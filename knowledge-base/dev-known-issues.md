@@ -185,8 +185,9 @@ the row was last found rewritten today or on the previous run day (`state::strea
 
 **Symptom**: `run --apply` prints dozens of `SKIPPED ...: a build holds .cargo-lock` lines although
 no build is running.
-**Cause**: `cargo-clean` takes the `.cargo-lock` of every profile even in a preview and keeps it for
-the whole pass (about 2 minutes over hundreds of targets). A second run started meanwhile (a preview
+**Cause**: `cargo-clean` takes the `.cargo-lock` of every profile even in a preview. Since 0.4.2 it
+holds them per target (collect, plan, apply, release), not for the whole pass, so the window is
+shorter but still there. A second run started meanwhile (a preview
 in another terminal, an agent verifying an install) makes the first one skip those profiles.
 **Action**: run one `cargo-clean`/`run` at a time; verify an install with `--version` or `cmp` of the
 binaries, not with a real-data preview.
@@ -208,3 +209,24 @@ binary whose modules are `pub(crate)`.
 **Action**: a deliberate exception (owner, 2026-11-11). The pure decoders and helpers are covered by
 proptest properties instead (`src/sys.rs`, `src/config.rs`, `src/applesauce.rs`, `src/progress.rs`).
 Revisit if a library target appears for another reason.
+
+## `cargo-clean` misses a target dir no manifest names, or one without the tag
+
+**Symptom**: the disk fills with Cargo builds although `cargo-clean` runs daily; the log shows few
+`target dirs` and frees little. Seen 2026-11-11: about 550 GiB of build output, 1.7 GiB freed.
+**Cause**: until 0.4.2 target dirs were found only through `Cargo.toml` and `.cargo/config.toml`,
+and a dir without Cargo's `CACHEDIR.TAG` was skipped silently. `CARGO_TARGET_DIR` set in a Makefile
+or by an agent (`target/dev-stand/<name>`, `.var/<name>`) was invisible, and a target whose tag was
+lost (`tp-inventory/target`) too.
+**Action**: since 0.4.2 tagged dirs are found by their tag (walk + 1-2 levels below a found target)
+and an untagged named target is a `WARN ... no Cargo CACHEDIR.TAG`. For such a WARN on a real
+Cargo target, copy the tag file from any other target into it.
+
+## Many targets can exhaust the open-file limit under launchd
+
+**Symptom**: `ERROR cannot open journal .../removed.tsv: Too many open files (os error 24); nothing
+was changed`, and `cargo-clean tm_exclude ... errors=<all targets>`.
+**Cause**: launchd starts the agent with `maxfiles` 256 (`launchctl limit maxfiles`). 0.4.1 held
+the lock files of every profile of every target at once; 60 targets went past the limit.
+**Action**: fixed in 0.4.2 (one target at a time). Reproduce with `ulimit -n 64` on a temp tree of
+40 targets; an interactive shell has a higher limit and hides it.
