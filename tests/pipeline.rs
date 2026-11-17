@@ -830,6 +830,152 @@ fn cargo_clean_keeps_fresh_and_locked_units() {
     force_remove(&env.base);
 }
 
+/// Writes a `[cargo_clean]` table with `roots` and a 30-day window into the env's config.
+fn cargo_clean_config(env: &Env, roots: &Path) {
+    let body = fs::read_to_string(&env.config).unwrap();
+    fs::write(
+        &env.config,
+        format!(
+            "{body}\n[cargo_clean]\nroots = [\"{}\"]\nmax_age_secs = 2592000\n",
+            roots.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cargo_clean_removes_stale_new_layout_units() {
+    let env = Env::new("cargonew", "");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 86400);
+    let set_old = |p: &Path| {
+        fs::File::open(p)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old).set_accessed(old))
+            .unwrap();
+    };
+    let proj = env.home.join("src/n");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"n\"\n").unwrap();
+    let t = proj.join("target");
+    let p = t.join("debug");
+    // The build-dir layout of Cargo 1.100: `build/<pkg>/<hash>/{fingerprint,out}`.
+    let units = [
+        ("a", "1111111111111111", false),
+        ("b", "2222222222222222", true),
+        ("u", "3333333333333333", false),
+    ];
+    for (pkg, h, _) in units {
+        let u = p.join("build").join(pkg).join(h);
+        fs::create_dir_all(u.join("fingerprint")).unwrap();
+        fs::create_dir_all(u.join("out")).unwrap();
+        fs::write(u.join(format!("fingerprint/lib-{pkg}")), "0100000000000000").unwrap();
+        fs::write(u.join(format!("out/lib{pkg}-{h}.rlib")), "x").unwrap();
+    }
+    // `u` holds an entry Cargo 1.100 does not write.
+    fs::write(p.join("build/u/3333333333333333/extra"), "x").unwrap();
+    fs::write(p.join(".cargo-lock"), "").unwrap();
+    fs::write(
+        t.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo.\n",
+    )
+    .unwrap();
+    for (pkg, h, fresh) in units {
+        if fresh {
+            continue;
+        }
+        let u = p.join("build").join(pkg).join(h);
+        for f in [
+            format!("fingerprint/lib-{pkg}"),
+            "fingerprint".into(),
+            format!("out/lib{pkg}-{h}.rlib"),
+            "out".into(),
+            "extra".into(),
+            String::new(),
+        ] {
+            if u.join(&f).exists() {
+                set_old(&u.join(f));
+            }
+        }
+    }
+    cargo_clean_config(&env, &env.home.join("src"));
+    let out = env.exec(&["cargo-clean", "--apply"], None);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!p.join("build/a/1111111111111111").exists());
+    assert!(
+        p.join("build/b/2222222222222222/out/libb-2222222222222222.rlib")
+            .exists()
+    );
+    assert!(p.join("build/u/3333333333333333/extra").exists());
+    let j = fs::read_to_string(env.log.with_file_name("removed.tsv")).unwrap();
+    let lines: Vec<&str> = j
+        .lines()
+        .filter(|l| l.contains("\tcargo-clean\t"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{j}");
+    assert!(lines[0].contains("build/a/1111111111111111"), "{j}");
+    let log = env.log_text();
+    assert!(
+        log.contains("build/u/3333333333333333: unknown entry in a Cargo build unit"),
+        "{log}"
+    );
+    assert!(log.contains(": 1 items, "), "{log}");
+    force_remove(&env.base);
+}
+
+/// The lock check against a real build: during a build script's sleep, `cargo-clean` skips the
+/// target because Cargo holds its profile locks. Needs `cargo` on `PATH`; run with `--ignored`.
+#[test]
+#[ignore = "runs a real cargo build (needs cargo on PATH, ~10 s)"]
+fn a_running_cargo_build_holds_a_profile_lock() {
+    let env = Env::new("cargolock", "");
+    let proj = env.home.join("src/sleeper");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"sleeper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/lib.rs"), "").unwrap();
+    let marker = env.base.join("build-script-running");
+    fs::write(
+        proj.join("build.rs"),
+        format!(
+            "fn main() {{\n    std::fs::write({:?}, \"\").unwrap();\n    \
+             std::thread::sleep(std::time::Duration::from_secs(8));\n}}\n",
+            marker.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut build = Command::new("cargo")
+        .arg("build")
+        .current_dir(&proj)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the build script never ran"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    cargo_clean_config(&env, &env.home.join("src"));
+    let out = env.exec(&["cargo-clean", "--verbose"], None);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(build.wait().unwrap().success());
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text.contains("SKIPPED") && text.contains("a build holds"),
+        "{text}"
+    );
+    force_remove(&env.base);
+}
+
 #[test]
 fn tm_exclude_and_run() {
     let env = Env::new("tmx", "");

@@ -125,15 +125,17 @@ run = false
 # .cargo/config.toml (or ~/.cargo/config.toml) says otherwise; `build.build-dir` is cleaned as
 # well. Only directories with Cargo's CACHEDIR.TAG are touched (a named one without it is a
 # WARN). Target dirs no manifest names (CARGO_TARGET_DIR) are found by that tag: below the
-# roots, and one or two levels below a found target (target/dev-stand/<name>). In a git
+# roots, and up to 8 levels below a found target (target/dev-stand/<name>/...). In a git
 # worktree the stale final artifacts of every profile go, whatever keep_final_*. In each profile dir
 # (debug, release, <triple>/<profile>) a build unit, `.fingerprint/<name>-<hash>` with
-# `build/<name>-<hash>` and the `deps` entries of that hash, is deleted when none of them was
+# `build/<name>-<hash>` and the `deps` entries of that hash (Cargo 1.100: a whole
+# `build/<pkg>/<hash>` dir; one with an unknown entry is kept, a WARN), is deleted when none was
 # modified (or a file read) for max_age_secs and no fresh unit was built against it (its
 # .fingerprint JSON); `incremental` dirs by their own age. The final artifacts at the top of
 # debug / release (and their examples) stay while keep_final_debug / keep_final_release are
 # true; with false they go too once not used (modified or run) for max_age_secs. A profile
-# whose Cargo lock a build holds is skipped; `exclude` also keeps whole profiles ("release"). Refusals, preview,
+# whose Cargo lock a build holds is skipped; `exclude` also keeps whole profiles ("release") and,
+# in the Cargo 1.100 layout, every unit of a package ("<pkg>"). Refusals, preview,
 # `--apply` and the journal as for [purge]; `run` as for [trash].
 [cargo_clean]
 roots = []

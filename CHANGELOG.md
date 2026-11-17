@@ -6,6 +6,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `cargo-clean` handles the build-dir layout of Cargo 1.100: a `build/<pkg>/<hash>` unit ages
+  and goes as a whole under the same rules (freshness, the dependency graph across both layouts,
+  locks, excludes), and a profile holding only that layout (no `.fingerprint`) is recognised by
+  its units and a Cargo lock file. Before, such units were never cleaned. A unit directory with
+  an entry Cargo 1.100 does not write is kept and logged as a warning.
+- Tagged target directories are found down to 8 levels below the nearest found target (was one
+  or two); profiles, unit directories, `.git`, `node_modules`, symlinks and other volumes are not
+  entered, and a tagged directory below a refused `<triple>`-like dir is not a separate target.
+- A tagged nested target with a profile of its own (`target/rust-analyzer`) has all its
+  profiles, its `<triple>/<profile>` too, locked and cleaned with the outer target in one graph
+  (a target nested below it with cross profiles of its own is left alone);
+  new-layout units without a Cargo lock file skip the target like a lock-less legacy profile.
+
+### Changed
+
+- In the Cargo 1.100 layout an `exclude` matches the package directory: `exclude = ["<pkg>"]`
+  keeps every unit of that package.
+- The log has one line per cleaned target: its items, size and time taken.
+
 ## [0.4.2] - 2026-11-12
 
 ### Added

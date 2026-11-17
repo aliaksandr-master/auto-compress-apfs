@@ -104,10 +104,12 @@ written to <log_dir>/removed.tsv. Protected locations and the tool's own dirs ar
 cargo-clean: Cargo projects are found by their Cargo.toml below the [cargo_clean] roots; in
 their target and build dirs (workspace root, build.target-dir / build.build-dir of
 .cargo/config.toml, only with Cargo's CACHEDIR.TAG) the build units (.fingerprint, build,
-deps, incremental entries) not used for max_age_secs are listed, plus the final debug /
+deps, incremental entries; build/<pkg>/<hash> dirs of Cargo 1.100) not used for max_age_secs
+are listed, plus the final debug /
 release artifacts when keep_final_debug / keep_final_release is false; with --apply deleted
 for good, the rest stays. A profile whose .cargo-lock a build holds is skipped. Target dirs
-no manifest names (CARGO_TARGET_DIR) are found by their tag; in a git worktree the stale
+no manifest names (CARGO_TARGET_DIR) are found by their tag, down to 8 levels below a found
+target; in a git worktree the stale
 final artifacts of every profile go too.
 trash / purge / cargo-clean / dedup show a progress line on a terminal and the totals; -v
 lists every item (and why one is blocked) and mirrors the log to stderr; run -v passes it on.
@@ -1025,6 +1027,7 @@ fn run_remove(
     let mut out = remove::Outcome::default();
     let mut failed_late = false;
     for batch in batches {
+        let started = Instant::now();
         let mut targets = Vec::new();
         let matched = match batch {
             Some(t) => {
@@ -1036,6 +1039,12 @@ fn run_remove(
                 );
                 let mut matched = Vec::new();
                 for t in &targets {
+                    for u in &t.unknown {
+                        log.warn(format_args!(
+                            "{name}: kept {}: unknown entry in a Cargo build unit",
+                            u.display()
+                        ));
+                    }
                     for (profile, why) in &t.skipped {
                         log.info(format_args!("{name}: skipped {}: {why}", profile.display()));
                         print_painted(&format!(
@@ -1059,6 +1068,27 @@ fn run_remove(
             if let Some(t) = targets.first() {
                 i.rule.clone_from(&t.rule);
             }
+        }
+        if let Some(t) = targets.first() {
+            // Only what may go counts; blocked items are named apart.
+            let (n, bytes, blocked) = part.iter().fold((0u64, 0u64, 0u64), |(n, b, k), i| {
+                if i.blocked.is_none() {
+                    (n + 1, b + i.bytes, k)
+                } else {
+                    (n, b, k + 1)
+                }
+            });
+            let blocked = if blocked > 0 {
+                format!(", {blocked} blocked")
+            } else {
+                String::new()
+            };
+            log.info(format_args!(
+                "{name}: {}: {n} items, {}{blocked}, {} ms",
+                t.root.display(),
+                human(bytes),
+                started.elapsed().as_millis()
+            ));
         }
         if args.apply {
             let o = match remove::apply(&part, action, &trash_dir, &journal, log) {

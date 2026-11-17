@@ -218,9 +218,24 @@ Revisit if a library target appears for another reason.
 and a dir without Cargo's `CACHEDIR.TAG` was skipped silently. `CARGO_TARGET_DIR` set in a Makefile
 or by an agent (`target/dev-stand/<name>`, `.var/<name>`) was invisible, and a target whose tag was
 lost (`tp-inventory/target`) too.
-**Action**: since 0.4.2 tagged dirs are found by their tag (walk + 1-2 levels below a found target)
-and an untagged named target is a `WARN ... no Cargo CACHEDIR.TAG`. For such a WARN on a real
+**Action**: since 0.4.2 tagged dirs are found by their tag (walk + levels below a found target,
+1-2 in 0.4.2, up to 8 since the next release; a tag deeper than 8 below the nearest found target is
+still missed) and an untagged named target is a `WARN ... no Cargo CACHEDIR.TAG`. For such a WARN on a real
 Cargo target, copy the tag file from any other target into it.
+
+## Cargo 1.100 build-dir layout: units in `build/<pkg>/<hash>`
+
+**Symptom**: `cargo-clean` frees nothing in targets built by Cargo 1.100; a profile with only
+`build`, `incremental` and lock files (no `.fingerprint`, no `deps`) is not even locked.
+**Cause**: Cargo 1.100 moved intermediate artifacts to `build/<pkg>/<hash>/{fingerprint,out,run}`
+(Cargo CHANGELOG 1.100, #17354; "not a stable interface"). Up to 0.4.2 a profile was recognised only
+by `.fingerprint` and units only in the legacy layout.
+**Action**: since the next release a profile is also one with new-layout units plus a Cargo lock
+file, and a `build/<pkg>/<hash>` dir is a unit deleted whole. A unit dir holding an entry other than
+`fingerprint`, `out`, `run` is kept with `WARN ... unknown entry in a Cargo build unit`: check
+whether Cargo changed the layout again before widening the list. Lock check against a real build:
+`cargo test --test pipeline a_running_cargo_build_holds_a_profile_lock -- --ignored` (passed
+2026-11-17, cargo 1.100.0: the target is SKIPPED with "a build holds" during the build script).
 
 ## Many targets can exhaust the open-file limit under launchd
 

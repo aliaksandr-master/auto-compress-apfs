@@ -347,13 +347,28 @@ auto-compress-apfs -h|--help | -V|--version
   outside the roots. Only directories with the `CACHEDIR.TAG` Cargo writes are touched; a
   directory a manifest names that lacks the tag is logged as a WARN and left alone. Target dirs
   no manifest names (a `CARGO_TARGET_DIR`) are found by their tag: a Cargo `CACHEDIR.TAG` met
-  while walking the roots, and tagged directories one or two levels below a found target that
-  are not its profiles (`target/dev-stand/<name>`). Inside a linked git worktree (the nearest
+  while walking the roots, and tagged directories down to 8 levels below the nearest found
+  target that are not its profiles (`target/dev-stand/<name>/...`; a tag deeper than that is not
+  found). That scan enters no profile, unit directory, `.git`, `node_modules`, symlink or other
+  volume. A tagged directory holding a profile of the target it lies in (`target/<triple>`) is
+  part of that target; nothing tagged below it becomes a separate target, and is cleaned only
+  where it is a profile of that target. A tagged child with a profile of its own (a nested
+  target such as `target/rust-analyzer`) has its profiles, its own `<triple>/<profile>` too,
+  locked and cleaned with the outer target, in one dependency graph; a target nested below it
+  that has cross profiles of its own (`<child>/<dir>/<triple>/<profile>`) is left alone, never
+  cleaned. A tagged directory that
+  merely holds another found target (a shared tagged parent) is refused alone; its other
+  tagged children are still found. Inside a linked git worktree (the nearest
   `.git` is a file whose `gitdir:` points into a `worktrees` directory and holds `commondir`) the stale final
   artifacts of every profile go too, whatever `keep_final_*` says. In
   every profile directory (`debug`, `release`, `<triple>/<profile>`, recognised by its
-  `.fingerprint`) a build unit is `.fingerprint/<name>-<hash>` plus `build/<name>-<hash>` and
-  every `deps` entry with `-<hash>` in its name. A unit is fresh when one of these (or their
+  `.fingerprint`, or by units of the Cargo 1.100 layout together with a Cargo lock file; such
+  units without a lock file skip the whole target, as a legacy profile without one does) a build
+  unit is `.fingerprint/<name>-<hash>` plus `build/<name>-<hash>` and every `deps` entry with
+  `-<hash>` in its name, or, in the build-dir layout of Cargo 1.100, a whole
+  `build/<pkg>/<hash>` directory (its `fingerprint`, `out` and, for a build script run, `run`).
+  That layout is not a stable Cargo interface: a unit directory holding any other entry is kept
+  and logged as a WARN, and one without `fingerprint` is aged by itself. A unit is fresh when one of these (or their
   direct children) was modified, or a file read, within `max_age_secs` (default 2592000, 30
   days; this tool's own reads of `.fingerprint` files do not count); a unit a fresh unit of any
   profile of the same target was built against (named in its `.fingerprint` JSON) is kept too,
@@ -371,7 +386,8 @@ auto-compress-apfs -h|--help | -V|--version
   `.cargo-artifact-lock`: a build in progress) or a profile has none; the locks taken are held until the
   deletes are done, so a build started meanwhile waits. `exclude` keeps every entry it or one of
   its directories below the target matches (`exclude = ["release"]` keeps that profile, and its
-  dependencies); an exclude matching the target dir or one of its parents keeps the target.
+  dependencies; in the Cargo 1.100 layout `exclude = ["<pkg>"]` keeps every unit of that package,
+  where the legacy layout needs `<name>-<hash>`); an exclude matching the target dir or one of its parents keeps the target.
   Preview, `--apply`, refusals and the `removed.tsv` journal (action `cargo-clean`, the workspace
   manifest as the rule) are those of `purge`. Directory access times are not used (listing a
   directory moves them).

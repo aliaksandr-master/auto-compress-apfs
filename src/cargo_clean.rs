@@ -4,17 +4,20 @@
 //! build units nobody rebuilt for `max_age_secs` are deleted, the rest stays, so the next build
 //! only rebuilds what was removed. A unit is a `.fingerprint/<name>-<hash>` directory of a
 //! profile directory (`target/<profile>` or `target/<triple>/<profile>`) together with
-//! `build/<name>-<hash>` and every `deps` entry carrying `-<hash>`. A unit is kept when it was
-//! modified (files in `deps`/`build` also: read) within the window, or when a kept unit of any
-//! profile of the target was built against it (its fingerprint JSON names it). Orphan `deps`
-//! entries and `incremental/<name>-<hash>` directories are aged by themselves. Top-level files
-//! of a profile (the final binaries) are never touched, nor anything reached via a symlink. A
+//! `build/<name>-<hash>` and every `deps` entry carrying `-<hash>`; in the build-dir layout of
+//! Cargo 1.100 it is a whole `build/<pkg>/<hash>` directory (`fingerprint`, `out`, `run`), one
+//! with any other entry kept and reported. A unit is kept when it was modified (files in
+//! `deps`/`build` also: read) within the window, or when a kept unit of any profile of the
+//! target was built against it (its fingerprint JSON names it), across both layouts. Orphan
+//! `deps` entries, new-layout unit dirs without `fingerprint` and `incremental/<name>-<hash>`
+//! directories are aged by themselves. Top-level files of a profile (the final binaries) stay
+//! unless `KeepFinal` lets them go, and nothing reached via a symlink is touched. A
 //! target with a profile whose Cargo lock another process holds (a build in progress) is
 //! skipped; the locks taken are held until the deletes are done, so a build started meanwhile
 //! waits.
 
 use crate::walk::{Matched, Matcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -54,21 +57,77 @@ fn child_dirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Profile directories of a target: those holding `.fingerprint`, one or two levels down.
-pub(crate) fn profile_dirs(target: &Path) -> Vec<PathBuf> {
+/// Whether `s` is 16 lowercase hex digits (a Cargo unit hash).
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `p` is a unit of the build-dir layout of Cargo 1.100: a real directory
+/// `build/<pkg>/<16 hex>` holding a real `fingerprint` directory.
+fn is_unit_dir(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(is_hex16)
+        && is_real_dir(p)
+        && is_real_dir(&p.join("fingerprint"))
+}
+
+/// Whether `d/build/<pkg>` holds a unit of the new layout for some real directory `<pkg>`.
+fn has_new_units(d: &Path) -> bool {
+    child_dirs(&d.join("build"))
+        .iter()
+        .any(|pkg| child_dirs(pkg).iter().any(|h| is_unit_dir(h)))
+}
+
+/// Whether `d` is a profile directory: it holds `.fingerprint` (the legacy layout), or units of
+/// the new layout together with one of Cargo's lock files (without the lock a directory that
+/// merely looks like one, whose top-level files would go as finals, is not taken).
+fn is_profile(d: &Path) -> bool {
+    is_real_dir(&d.join(".fingerprint"))
+        || (has_new_units(d)
+            && LOCK_NAMES
+                .iter()
+                .any(|n| fs::symlink_metadata(d.join(n)).is_ok_and(|m| m.is_file())))
+}
+
+/// The directories at a profile position of a target that hold `.fingerprint` or new-layout
+/// units (with or without a lock file): one or two levels down, and below a tagged child that
+/// holds a profile itself (a nested target such as `target/rust-analyzer`, whose host profile
+/// the target takes) also `<child>/<triple>/<profile>`, so its cross profiles join the graph
+/// and locks of the same target. A tagged child holding no profile of its own (only nested
+/// targets, `target/<dir>/<target>/<profile>`) gets no third level, and a `<child>/<c>` with
+/// profiles one level deeper still (a nested target with its own cross profiles) is skipped.
+fn profile_candidates(target: &Path) -> Vec<PathBuf> {
+    let like = |d: &Path| is_real_dir(&d.join(".fingerprint")) || has_new_units(d);
     let mut out = Vec::new();
     for d in child_dirs(target) {
-        if is_real_dir(&d.join(".fingerprint")) {
+        if like(&d) {
             out.push(d);
-        } else {
-            out.extend(
-                child_dirs(&d)
-                    .into_iter()
-                    .filter(|p| is_real_dir(&p.join(".fingerprint"))),
-            );
+            continue;
+        }
+        let (own, rest): (Vec<PathBuf>, Vec<PathBuf>) =
+            child_dirs(&d).into_iter().partition(|c| like(c));
+        let nested = !own.is_empty() && is_cargo_target(&d);
+        out.extend(own);
+        if nested {
+            for c in &rest {
+                let (own, deeper): (Vec<PathBuf>, Vec<PathBuf>) =
+                    child_dirs(c).into_iter().partition(|p| like(p));
+                // A nested target with cross profiles of its own (`<c>/<triple>/<profile>`) is
+                // not taken in part: it stays refused, uncleaned.
+                if !deeper.iter().any(|y| child_dirs(y).iter().any(|p| like(p))) {
+                    out.extend(own);
+                }
+            }
         }
     }
     out
+}
+
+/// Profile directories of a target (see `is_profile` and `profile_candidates`).
+pub(crate) fn profile_dirs(target: &Path) -> Vec<PathBuf> {
+    profile_candidates(target)
+        .into_iter()
+        .filter(|p| is_profile(p))
+        .collect()
 }
 
 /// The lock files Cargo holds in a profile directory during a build.
@@ -139,7 +198,7 @@ fn newest_use(p: &Path, atime: bool) -> SystemTime {
 /// The `<hash>` of `<name>-<hash>`: 16 lowercase hex digits after the last `-`.
 fn unit_hash(name: &str) -> Option<&str> {
     let (_, h) = name.rsplit_once('-')?;
-    (h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(h)
+    is_hex16(h).then_some(h)
 }
 
 /// The unit hash in a `deps` entry name: `-<16 hex>` followed by `.` or the end.
@@ -148,7 +207,7 @@ fn deps_hash(name: &str) -> Option<&str> {
     while let Some(i) = rest.find('-') {
         let after = &rest[i + 1..];
         if let Some(h) = after.get(..16)
-            && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && is_hex16(h)
             && matches!(after.as_bytes().get(16), None | Some(b'.'))
         {
             return Some(h);
@@ -241,31 +300,78 @@ fn json_deps(text: &str) -> Option<Vec<u64>> {
 }
 
 struct Unit {
+    /// Its fingerprint directory (named in errors).
     fp: PathBuf,
-    build: Option<PathBuf>,
-    deps: Vec<PathBuf>,
+    /// What goes when it is stale: legacy `.fingerprint/<name>-<hash>`, `build/<name>-<hash>`
+    /// and its `deps` entries; new layout its `build/<pkg>/<hash>` directory alone.
+    paths: Vec<PathBuf>,
     fresh: bool,
     fingerprints: Vec<u64>,
     /// Fingerprints of the units it was built against; `None`: a JSON was not parseable.
     uses: Option<Vec<u64>>,
 }
 
-/// Adds the units of one profile to `units`; returns its `deps` entries whose hash names no
-/// unit there.
-#[expect(
-    clippy::case_sensitive_file_extension_comparisons,
-    reason = "cargo names its fingerprint json files with a lowercase `.json`"
-)]
+impl Unit {
+    /// The unit whose fingerprint directory is `fp`, reading its own fingerprints and the
+    /// dependencies its JSON files list.
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "cargo names its fingerprint json files with a lowercase `.json`"
+    )]
+    fn new(fp: PathBuf, paths: Vec<PathBuf>, fresh: bool) -> Self {
+        // An unlistable fingerprint dir reads as "not parseable", not as "no dependencies".
+        let uses = fs::read_dir(&fp).ok().and_then(|_| {
+            names(&fp)
+                .into_iter()
+                .filter(|(n, _)| n.ends_with(".json"))
+                .try_fold(Vec::new(), |mut acc, (_, p)| {
+                    acc.extend(json_deps(&fs::read_to_string(p).ok()?)?);
+                    Some(acc)
+                })
+        });
+        Self {
+            fingerprints: own_fingerprints(&fp),
+            fp,
+            paths,
+            fresh,
+            uses,
+        }
+    }
+}
+
+/// The entries Cargo 1.100 puts into a new-layout unit directory; any other one (the layout is
+/// not a stable interface) keeps the unit.
+const UNIT_ENTRIES: [&str; 3] = ["fingerprint", "out", "run"];
+
+/// Whether `name` is one of `UNIT_ENTRIES` (a name that is not UTF-8 never is).
+fn is_unit_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| UNIT_ENTRIES.contains(&n))
+}
+
+/// What one profile adds besides its units.
+#[derive(Default)]
+struct ProfileRest {
+    /// `deps` entries whose hash names no legacy unit there, by hash.
+    deps: HashMap<String, Vec<PathBuf>>,
+    /// New-layout unit directories without a fingerprint not used since the cutoff.
+    orphans: Vec<PathBuf>,
+    /// New-layout unit directories kept for an entry Cargo 1.100 does not write.
+    unknown: Vec<PathBuf>,
+}
+
+/// Adds the units of one profile to `units`, of both layouts: legacy
+/// `.fingerprint/<name>-<hash>` (with `build/<name>-<hash>` and the `deps` entries of the hash)
+/// and new `build/<pkg>/<hash>` (holding `fingerprint`, `out` and for a build script run `run`).
 fn profile_units(
     profile: &Path,
     keep_all: bool,
     cutoff: SystemTime,
     units: &mut Vec<Unit>,
-) -> HashMap<String, Vec<PathBuf>> {
-    let mut deps: HashMap<String, Vec<PathBuf>> = HashMap::new();
+) -> ProfileRest {
+    let mut rest = ProfileRest::default();
     for (name, p) in names(&profile.join("deps")) {
         if let Some(h) = deps_hash(&name) {
-            deps.entry(h.to_owned()).or_default().push(p);
+            rest.deps.entry(h.to_owned()).or_default().push(p);
         }
     }
     for (name, fp) in names(&profile.join(".fingerprint")) {
@@ -275,32 +381,69 @@ fn profile_units(
         if !is_real_dir(&fp) {
             continue;
         }
-        let build = Some(profile.join("build").join(&name))
-            .filter(|b| is_real_dir(&profile.join("build")) && fs::symlink_metadata(b).is_ok());
-        let unit_deps = deps.remove(hash).unwrap_or_default();
+        // A package dir of the new layout that happens to look like `<name>-<hash>` is not it.
+        let build = Some(profile.join("build").join(&name)).filter(|b| {
+            is_real_dir(&profile.join("build"))
+                && fs::symlink_metadata(b).is_ok()
+                && !child_dirs(b).iter().any(|h| is_unit_dir(h))
+        });
+        let unit_deps = rest.deps.remove(hash).unwrap_or_default();
         // This tool reads the fingerprint files (moving their access time): only their
         // modification time counts. `deps` and `build` are never read here.
         let newest = std::iter::once(newest_use(&fp, false))
             .chain(unit_deps.iter().chain(&build).map(|p| newest_use(p, true)))
             .max()
             .unwrap_or_else(SystemTime::now);
-        let uses = names(&fp)
-            .into_iter()
-            .filter(|(n, _)| n.ends_with(".json"))
-            .try_fold(Vec::new(), |mut acc, (_, p)| {
-                acc.extend(json_deps(&fs::read_to_string(p).ok()?)?);
-                Some(acc)
-            });
-        units.push(Unit {
-            fingerprints: own_fingerprints(&fp),
-            fp,
-            build,
-            deps: unit_deps,
-            fresh: keep_all || newest >= cutoff,
-            uses,
-        });
+        let paths = std::iter::once(fp.clone())
+            .chain(build)
+            .chain(unit_deps)
+            .collect();
+        units.push(Unit::new(fp, paths, keep_all || newest >= cutoff));
     }
-    deps
+    for (_, pkg) in names(&profile.join("build")) {
+        if !is_real_dir(&pkg) {
+            continue;
+        }
+        for (name, h) in names(&pkg) {
+            if !is_hex16(&name) || !is_real_dir(&h) {
+                continue;
+            }
+            // Unlistable counts as unknown: kept.
+            if fs::read_dir(&h).map_or(true, |rd| {
+                rd.into_iter()
+                    .any(|e| e.map_or(true, |e| !is_unit_entry(&e.file_name())))
+            }) {
+                // Kept, a unit with its dependencies too.
+                if is_unit_dir(&h) {
+                    units.push(Unit::new(h.join("fingerprint"), vec![h.clone()], true));
+                }
+                rest.unknown.push(h);
+                continue;
+            }
+            // Only what exists is aged: a missing `run` (a lib unit) is not "unreadable".
+            let parts = ["out", "run"]
+                .map(|n| h.join(n))
+                .into_iter()
+                .filter(|p| fs::symlink_metadata(p).is_ok());
+            if is_unit_dir(&h) {
+                let fp = h.join("fingerprint");
+                let newest = [newest_use(&h, false), newest_use(&fp, false)]
+                    .into_iter()
+                    .chain(parts.map(|p| newest_use(&p, true)))
+                    .max()
+                    .unwrap_or_else(SystemTime::now);
+                units.push(Unit::new(fp, vec![h], keep_all || newest >= cutoff));
+            } else if !keep_all
+                && std::iter::once(newest_use(&h, true))
+                    .chain(parts.map(|p| newest_use(&p, true)))
+                    .all(|t| t < cutoff)
+            {
+                // An orphan (an interrupted build or delete): by its own age.
+                rest.orphans.push(h);
+            }
+        }
+    }
+    rest
 }
 
 /// Which final artifacts `cargo-clean` keeps whatever their age: those of the `debug` (dev)
@@ -352,20 +495,35 @@ fn stale_finals(profile: &Path, cutoff: SystemTime) -> Vec<PathBuf> {
 /// of `deps` entries) stay unless `keep` allows them to go; those not used since `cutoff` are
 /// then listed too.
 /// `Err` when a kept unit's dependencies cannot be read: then nothing is listed.
+#[cfg(test)]
 pub(crate) fn stale_entries(
     profiles: &[(PathBuf, bool)],
     cutoff: SystemTime,
     keep: KeepFinal,
 ) -> Result<Vec<PathBuf>, String> {
+    stale_entries_with_notes(profiles, cutoff, keep).map(|(s, _)| s)
+}
+
+/// `stale_entries`, plus the new-layout unit directories kept because they hold an entry
+/// Cargo 1.100 does not write (sorted).
+pub(crate) fn stale_entries_with_notes(
+    profiles: &[(PathBuf, bool)],
+    cutoff: SystemTime,
+    keep: KeepFinal,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut units = Vec::new();
     let mut out = Vec::new();
+    let mut notes = Vec::new();
     for (profile, keep_all) in profiles {
-        let mut deps = profile_units(profile, *keep_all, cutoff, &mut units);
+        let rest = profile_units(profile, *keep_all, cutoff, &mut units);
+        notes.extend(rest.unknown);
+        out.extend(rest.orphans);
         // `deps` entries whose unit is gone (an interrupted build or delete): by their own age.
         if !keep_all {
             out.extend(
-                deps.drain()
-                    .flat_map(|(_, v)| v)
+                rest.deps
+                    .into_values()
+                    .flatten()
                     .filter(|p| newest_use(p, true) < cutoff),
             );
             for (name, p) in names(&profile.join("incremental")) {
@@ -378,11 +536,13 @@ pub(crate) fn stale_entries(
             }
         }
     }
-    let by_fingerprint: HashMap<u64, usize> = units
-        .iter()
-        .enumerate()
-        .flat_map(|(k, u)| u.fingerprints.iter().map(move |f| (*f, k)))
-        .collect();
+    // Every unit storing a fingerprint: twins (none seen on disk) are all kept.
+    let mut by_fingerprint: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (k, u) in units.iter().enumerate() {
+        for f in &u.fingerprints {
+            by_fingerprint.entry(*f).or_default().push(k);
+        }
+    }
     let mut stack: Vec<usize> = (0..units.len()).filter(|&k| units[k].fresh).collect();
     while let Some(k) = stack.pop() {
         let Some(uses) = units[k].uses.clone() else {
@@ -392,21 +552,20 @@ pub(crate) fn stale_entries(
             ));
         };
         for f in uses {
-            if let Some(&d) = by_fingerprint.get(&f)
-                && !units[d].fresh
-            {
-                units[d].fresh = true;
-                stack.push(d);
+            for &d in by_fingerprint.get(&f).into_iter().flatten() {
+                if !units[d].fresh {
+                    units[d].fresh = true;
+                    stack.push(d);
+                }
             }
         }
     }
     for u in units.into_iter().filter(|u| !u.fresh) {
-        out.push(u.fp);
-        out.extend(u.build);
-        out.extend(u.deps);
+        out.extend(u.paths);
     }
     out.sort();
-    Ok(out)
+    notes.sort();
+    Ok((out, notes))
 }
 
 /// A walk entry for `p` (lstat), for the checks of `remove::plan`.
@@ -431,6 +590,8 @@ pub(crate) struct Target {
     /// Profiles skipped (a build in progress, no or an unopenable lock, an unreadable
     /// dependency graph), with the reason.
     pub skipped: Vec<(PathBuf, String)>,
+    /// New-layout unit directories kept for an entry Cargo 1.100 does not write.
+    pub unknown: Vec<PathBuf>,
     /// Locks held until the deletes are done.
     pub locks: Vec<File>,
 }
@@ -517,43 +678,140 @@ pub(crate) fn target_dirs(
     (out, untagged)
 }
 
-/// Adds the Cargo target directories no manifest names (a `CARGO_TARGET_DIR`): the parents of
-/// the `CACHEDIR.TAG` files `tags` the walk found, then tagged directories one or two levels
-/// below any found target (`target/dev-stand/<name>`). Each is named by its own tag file. Only
-/// directories with Cargo's tag are added, and never one that holds or lies in a profile of an
-/// already found target (Cargo also tags `target/<triple>`, a part of its target).
-pub(crate) fn add_tagged_targets(found: &mut Vec<(PathBuf, String)>, tags: &[PathBuf]) {
-    let mut profiles: Vec<PathBuf> = found.iter().flat_map(|(r, _)| profile_dirs(r)).collect();
-    let add = |found: &mut Vec<(PathBuf, String)>, profiles: &mut Vec<PathBuf>, d: &Path| {
-        let Ok(real) = fs::canonicalize(d) else {
-            return;
-        };
-        if !is_cargo_target(&real)
-            || found.iter().any(|(p, _)| *p == real)
-            || profiles
-                .iter()
-                .any(|p| p.starts_with(&real) || real.starts_with(p))
-        {
-            return;
+/// How far below a found target `add_tagged_targets` looks for tagged directories (the
+/// deepest seen is 6).
+const TAG_SCAN_DEPTH: usize = 8;
+
+/// What `Tagger::add` made of a candidate directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tagged {
+    Added,
+    AlreadyFound,
+    /// It lies inside a found target and holds or lies in one of its profiles (a `<triple>`
+    /// dir): refused, and so is everything below it.
+    OwnsProfile,
+    /// It holds a profile of a found target below it (a shared tagged parent): refused alone.
+    HoldsTarget,
+    NotTarget,
+}
+
+/// The state of `add_tagged_targets`: the profiles of the found targets, with their target.
+struct Tagger {
+    /// `(profile, its target root)`, for the containment checks.
+    profiles: Vec<(PathBuf, PathBuf)>,
+    /// The same profiles, for pruning the scan.
+    profile_set: HashSet<PathBuf>,
+    /// Directories refused as `OwnsProfile`.
+    refused: Vec<PathBuf>,
+}
+
+impl Tagger {
+    fn track(&mut self, root: &Path) {
+        for p in profile_dirs(root) {
+            self.profile_set.insert(p.clone());
+            self.profiles.push((p, root.to_path_buf()));
         }
-        profiles.extend(profile_dirs(&real));
+    }
+
+    /// Adds `d` to `found` when it is a tagged Cargo target that is no part of one found.
+    fn add(&mut self, found: &mut Vec<(PathBuf, String)>, d: &Path) -> Tagged {
+        let Ok(real) = fs::canonicalize(d) else {
+            return Tagged::NotTarget;
+        };
+        if !is_cargo_target(&real) {
+            return Tagged::NotTarget;
+        }
+        if found.iter().any(|(p, _)| *p == real) {
+            return Tagged::AlreadyFound;
+        }
+        if self.refused.iter().any(|r| real.starts_with(r)) {
+            return Tagged::OwnsProfile;
+        }
+        let mut holds = false;
+        for (p, root) in &self.profiles {
+            if p.starts_with(&real) || real.starts_with(p) {
+                if real.starts_with(root) {
+                    self.refused.push(real);
+                    return Tagged::OwnsProfile;
+                }
+                holds = true;
+            }
+        }
+        if holds {
+            return Tagged::HoldsTarget;
+        }
+        self.track(&real);
         let rule = real.join("CACHEDIR.TAG").display().to_string();
         found.push((real, rule));
+        Tagged::Added
+    }
+
+    /// Looks for tagged targets in `dir` and up to `depth_left - 1` levels below it, never
+    /// into a profile, a unit directory or the internals of a profile-like directory, `.git`,
+    /// `node_modules`, a symlink or another device, nor below an added or refused target.
+    /// Only one directory is open at a time.
+    fn scan(
+        &mut self,
+        found: &mut Vec<(PathBuf, String)>,
+        dir: &Path,
+        dev: u64,
+        depth_left: usize,
+    ) {
+        if depth_left == 0 {
+            return;
+        }
+        // A lock-less profile is no profile, its internals are still not walked.
+        let profile_like = is_real_dir(&dir.join(".fingerprint")) || has_new_units(dir);
+        for c in child_dirs(dir) {
+            let name = c.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if matches!(name, ".git" | "node_modules")
+                || (profile_like
+                    && matches!(name, "incremental" | "deps" | ".fingerprint" | "build"))
+                || self.profile_set.contains(&c)
+                || fs::symlink_metadata(&c).map_or(true, |m| m.dev() != dev)
+                || is_unit_dir(&c)
+            {
+                continue;
+            }
+            let tagged = if is_cargo_target(&c) {
+                self.add(found, &c)
+            } else {
+                Tagged::NotTarget
+            };
+            if matches!(tagged, Tagged::NotTarget | Tagged::HoldsTarget) {
+                self.scan(found, &c, dev, depth_left - 1);
+            }
+        }
+    }
+}
+
+/// Adds the Cargo target directories no manifest names (a `CARGO_TARGET_DIR`): the parents of
+/// the `CACHEDIR.TAG` files `tags` the walk found, then tagged directories down to
+/// `TAG_SCAN_DEPTH` levels below the nearest found target (`target/dev-stand/<name>/...`);
+/// a tag deeper than that is not found. Each is named by its own tag file. Only directories
+/// with Cargo's tag are added, and never one that holds or lies in a profile of an already
+/// found target (Cargo also tags `target/<triple>`, a part of its target), nor anything tagged
+/// below such a dir inside a found target.
+pub(crate) fn add_tagged_targets(found: &mut Vec<(PathBuf, String)>, tags: &[PathBuf]) {
+    let mut tagger = Tagger {
+        profiles: Vec::new(),
+        profile_set: HashSet::new(),
+        refused: Vec::new(),
     };
+    for (r, _) in found.iter() {
+        tagger.track(r);
+    }
     // Ancestors first: an outer tagged dir is never dropped for holding a nested one's profile.
     let mut dirs: Vec<&Path> = tags.iter().filter_map(|t| t.parent()).collect();
     dirs.sort_by_key(|d| d.components().count());
     for d in dirs {
-        add(found, &mut profiles, d);
+        tagger.add(found, d);
     }
     let mut i = 0;
     while i < found.len() {
         let root = found[i].0.clone();
-        for d in child_dirs(&root) {
-            add(found, &mut profiles, &d);
-            for c in child_dirs(&d) {
-                add(found, &mut profiles, &c);
-            }
+        if let Ok(m) = fs::symlink_metadata(&root) {
+            tagger.scan(found, &root, m.dev(), TAG_SCAN_DEPTH);
         }
         i += 1;
     }
@@ -639,6 +897,7 @@ pub(crate) fn collect(
             rule,
             entries: Vec::new(),
             skipped: Vec::new(),
+            unknown: Vec::new(),
             locks: Vec::new(),
         };
         let Ok(real_root) = fs::canonicalize(&t.root) else {
@@ -649,7 +908,14 @@ pub(crate) fn collect(
         if excluded_at_or_above(&t.root, matcher) || excluded_at_or_above(&real_root, matcher) {
             continue;
         }
-        let profiles: Vec<(PathBuf, bool)> = profile_dirs(&t.root)
+        let (profiles, lockless): (Vec<PathBuf>, Vec<PathBuf>) = profile_candidates(&t.root)
+            .into_iter()
+            .partition(|p| is_profile(p));
+        // New-layout units without a lock file: skipped like a legacy profile without one.
+        for p in lockless {
+            t.skipped.push((p, "no Cargo lock file".into()));
+        }
+        let profiles: Vec<(PathBuf, bool)> = profiles
             .into_iter()
             .map(|p| {
                 let ex = excluded_below(&p, &t.root, matcher);
@@ -677,9 +943,10 @@ pub(crate) fn collect(
         } else {
             keep
         };
-        match stale_entries(&profiles, cutoff, keep) {
+        match stale_entries_with_notes(&profiles, cutoff, keep) {
             Err(why) => t.skipped.push((t.root.clone(), why)),
-            Ok(entries) => {
+            Ok((entries, unknown)) => {
+                t.unknown = unknown;
                 // realpath per parent directory: thousands of entries share one.
                 let mut inside: HashMap<PathBuf, bool> = HashMap::new();
                 t.entries.extend(entries.into_iter().filter(|p| {
@@ -1268,5 +1535,713 @@ mod tests {
         fs::create_dir_all(&sm).unwrap();
         fs::write(sm.join(".git"), "gitdir: ../../.git/modules/worktrees/x\n").unwrap();
         assert!(!in_worktree(&sm));
+    }
+
+    const HA: &str = "1111111111111111";
+    const HB: &str = "2222222222222222";
+    const HC: &str = "3333333333333333";
+
+    /// Writes Cargo's tag into `t` (created).
+    fn tag(t: &Path) {
+        fs::create_dir_all(t).unwrap();
+        fs::write(
+            t.join("CACHEDIR.TAG"),
+            format!(
+                "{CACHEDIR_SIGNATURE}\n# This file is a cache directory tag created by cargo.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Ages `p` and, for a real directory, everything below it (never through a symlink).
+    fn old_all(p: &Path) {
+        let m = fs::symlink_metadata(p).unwrap();
+        if m.file_type().is_symlink() {
+            return;
+        }
+        if m.is_dir() {
+            for e in fs::read_dir(p).unwrap() {
+                old_all(&e.unwrap().path());
+            }
+        }
+        old(p);
+    }
+
+    /// A fingerprint as Cargo stores it in a unit's fingerprint file.
+    #[expect(clippy::format_collect, reason = "test fixture: a hex fingerprint")]
+    fn le_hex(n: u64) -> String {
+        n.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A tagged `target` whose `debug` profile holds only its lock so far (no `.fingerprint`).
+    fn new_target(root: &Path) -> PathBuf {
+        let t = root.join("target");
+        tag(&t);
+        file(&t.join("debug/.cargo-lock"));
+        t
+    }
+
+    /// A new-layout unit `build/<pkg>/<hash>` of profile `p`: fingerprint `fp`, built against
+    /// `uses`, one `out` file; all of it aged when `stale`.
+    fn new_unit(p: &Path, pkg: &str, hash: &str, fp: u64, uses: &[u64], stale: bool) -> PathBuf {
+        let u = p.join("build").join(pkg).join(hash);
+        let f = u.join("fingerprint");
+        fs::create_dir_all(&f).unwrap();
+        fs::write(f.join(format!("lib-{pkg}")), le_hex(fp)).unwrap();
+        let deps: Vec<String> = uses
+            .iter()
+            .map(|n| format!(r#"[1,"d",false,{n}]"#))
+            .collect();
+        fs::write(
+            f.join(format!("lib-{pkg}.json")),
+            format!(r#"{{"deps":[{}]}}"#, deps.join(",")),
+        )
+        .unwrap();
+        file(&u.join(format!("out/lib{pkg}-{hash}.rlib")));
+        if stale {
+            old_all(&u);
+        }
+        u
+    }
+
+    /// `got` relative to `base`.
+    fn rel(got: &[PathBuf], base: &Path) -> Vec<String> {
+        got.iter()
+            .map(|x| x.strip_prefix(base).unwrap().display().to_string())
+            .collect()
+    }
+
+    fn stale_rel(p: &Path) -> Vec<String> {
+        rel(
+            &stale_entries(&[(p.to_path_buf(), false)], cutoff(), KEEP).unwrap(),
+            p,
+        )
+    }
+
+    #[test]
+    fn a_new_layout_profile_is_found() {
+        let d = tmp("newprof");
+        let t = new_target(&d.0);
+        new_unit(&t.join("debug"), "a", HA, 1, &[], false);
+        assert_eq!(profile_dirs(&t), vec![t.join("debug")]);
+    }
+
+    #[test]
+    fn a_new_layout_dir_without_lock_is_not_a_profile() {
+        let d = tmp("nolock");
+        let t = new_target(&d.0);
+        new_unit(&t.join("debug"), "a", HA, 1, &[], false);
+        fs::remove_file(t.join("debug/.cargo-lock")).unwrap();
+        assert!(profile_dirs(&t).is_empty());
+        // A lock without a unit is not one either.
+        file(&t.join("debug/.cargo-lock"));
+        fs::remove_dir_all(t.join("debug/build/a")).unwrap();
+        assert!(profile_dirs(&t).is_empty());
+    }
+
+    #[test]
+    fn a_tagged_triple_with_a_new_layout_profile_is_not_a_second_target() {
+        let d = tmp("newtriple");
+        let t = new_target(&d.0);
+        new_unit(&t.join("debug"), "a", HA, 1, &[], false);
+        let tr = t.join("x86_64-unknown-linux-musl");
+        tag(&tr);
+        file(&tr.join("debug/.cargo-lock"));
+        file(&tr.join("debug/.cargo-build-lock"));
+        new_unit(&tr.join("debug"), "b", HB, 2, &[], false);
+        let real = fs::canonicalize(&t).unwrap();
+        let mut found = vec![(real.clone(), "m".to_owned())];
+        add_tagged_targets(&mut found, &[]);
+        assert_eq!(found, vec![(real.clone(), "m".to_owned())]);
+        assert_eq!(
+            profile_dirs(&real),
+            vec![
+                real.join("debug"),
+                real.join("x86_64-unknown-linux-musl/debug")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stale_new_layout_unit_goes_whole() {
+        let d = tmp("newstale");
+        let p = new_target(&d.0).join("debug");
+        new_unit(&p, "a", HA, 1, &[], true);
+        new_unit(&p, "b", HB, 2, &[], false);
+        assert_eq!(stale_rel(&p), [format!("build/a/{HA}")]);
+    }
+
+    #[test]
+    fn a_dependency_of_a_fresh_new_layout_unit_stays() {
+        let d = tmp("newdep");
+        let p = new_target(&d.0).join("debug");
+        new_unit(&p, "a", HA, 1, &[], true);
+        new_unit(&p, "b", HB, 2, &[1], false);
+        new_unit(&p, "c", HC, 3, &[], true);
+        assert_eq!(stale_rel(&p), [format!("build/c/{HC}")]);
+    }
+
+    #[test]
+    fn the_graph_spans_both_layouts() {
+        let d = tmp("bothlayouts");
+        let p = target(&d.0).join("debug");
+        // A fresh new-layout unit built against the stale legacy unit `a`.
+        let fa = p.join(".fingerprint/a-0123456789abcdef");
+        fs::write(fa.join("lib-a"), le_hex(7)).unwrap();
+        old(&fa.join("lib-a"));
+        old(&fa);
+        new_unit(&p, "n", HA, 8, &[7], false);
+        // The fresh legacy unit `b` built against a stale new-layout unit.
+        new_unit(&p, "m", HB, 9, &[], true);
+        fs::write(
+            p.join(".fingerprint/b-fedcba9876543210/lib-b.json"),
+            r#"{"deps":[[1,"m",false,9]]}"#,
+        )
+        .unwrap();
+        assert_eq!(stale_rel(&p), ["incremental/a-0abc"]);
+    }
+
+    #[test]
+    fn an_unreadable_new_layout_json_deletes_nothing() {
+        let d = tmp("newjson");
+        let p = new_target(&d.0).join("debug");
+        let u = new_unit(&p, "a", HA, 1, &[], false);
+        fs::write(u.join("fingerprint/lib-a.json"), "{").unwrap();
+        new_unit(&p, "b", HB, 2, &[], true);
+        assert!(stale_entries(&[(p, false)], cutoff(), KEEP).is_err());
+    }
+
+    #[test]
+    fn a_held_lock_skips_a_new_layout_target() {
+        let d = tmp("newlock");
+        let t = new_target(&d.0);
+        new_unit(&t.join("debug"), "a", HA, 1, &[], true);
+        let held = File::open(t.join("debug/.cargo-lock")).unwrap();
+        held.lock().unwrap();
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let got = collect(vec![(t, "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].entries.is_empty());
+        assert_eq!(got[0].skipped.len(), 1, "{:?}", got[0].skipped);
+    }
+
+    #[test]
+    fn a_hash_named_package_dir_is_not_a_legacy_build_dir() {
+        let d = tmp("hashpkg");
+        let p = target(&d.0).join("debug");
+        // A package build dir named like the legacy `build/a-<hash>` of the stale unit `a`.
+        new_unit(&p, "a-0123456789abcdef", HA, 1, &[], false);
+        let got = stale_rel(&p);
+        assert!(got.contains(&".fingerprint/a-0123456789abcdef".to_owned()));
+        assert!(!got.iter().any(|x| x.starts_with("build/")), "{got:?}");
+    }
+
+    #[test]
+    fn an_orphan_hash_dir_ages_by_itself() {
+        let d = tmp("orphan");
+        let p = new_target(&d.0).join("debug");
+        new_unit(&p, "b", HB, 2, &[], false);
+        let o = p.join(format!("build/a/{HA}"));
+        file(&o.join("out/x"));
+        old_all(&o);
+        assert_eq!(stale_rel(&p), [format!("build/a/{HA}")]);
+        // Nothing goes from a profile an exclude keeps.
+        assert!(
+            stale_entries(&[(p, true)], cutoff(), KEEP)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_orphan_is_aged_by_its_own_mtime() {
+        let d = tmp("orphanfresh");
+        let p = new_target(&d.0).join("debug");
+        new_unit(&p, "b", HB, 2, &[], false);
+        // A fresh `out` keeps the orphan however old the hash dir is.
+        let o = p.join(format!("build/a/{HA}"));
+        file(&o.join("out/x"));
+        old(&o);
+        let c = p.join(format!("build/c/{HC}"));
+        file(&c.join("out/x"));
+        old_all(&c);
+        assert_eq!(stale_rel(&p), [format!("build/c/{HC}")]);
+    }
+
+    /// Fingerprint files of a real `serde` build (cargo 1.100): its lib, the run of its build
+    /// script and the build script's compile, as `build/serde/<hash>/fingerprint` holds them.
+    const SERDE_LIB: &str = "4e431ff51f498a95";
+    const SERDE_LIB_JSON: &str = r#"{"rustc":4106920547260086991,"features":"[\"default\", \"derive\", \"serde_derive\", \"std\"]","declared_features":"[\"alloc\", \"default\", \"derive\", \"rc\", \"serde_derive\", \"std\", \"unstable\"]","target":11327258112168116673,"profile":9469513639638652478,"path":9419856177450683466,"deps":[[6557439603276904804,"build_script_build",false,8493279237032929303],[11029742160753049355,"serde_core",false,9158963628958607518],[13312204359551525516,"serde_derive",false,9510928690626660222]],"local":[{"CheckDepInfo":{"dep_info":"debug/build/serde/19b3303b94c0caeb/fingerprint/dep-lib-serde","fingerprint":"mtime"}}],"rustflags":[],"config":9396254390672932401,"compile_kind":0}"#;
+    const SERDE_RUN: &str = "17688c7d7730de75";
+    const SERDE_RUN_JSON: &str = r#"{"rustc":4106920547260086991,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[6557439603276904804,"build_script_build",false,6937166702504367814]],"local":[{"RerunIfChanged":{"output":"debug/build/serde/623dc7e233f8ee5d/run/stdout","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}"#;
+    const SERDE_BUILD: &str = "c6d6707a5cc44560";
+    const SERDE_BUILD_JSON: &str = r#"{"rustc":4106920547260086991,"features":"[\"default\", \"derive\", \"serde_derive\", \"std\"]","declared_features":"[\"alloc\", \"default\", \"derive\", \"rc\", \"serde_derive\", \"std\", \"unstable\"]","target":5408242616063297496,"profile":7750172969620843481,"path":4917734833953488092,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"debug/build/serde/d229b296255535df/fingerprint/dep-build-script-build-script-build","fingerprint":"mtime"}}],"rustflags":[],"config":9396254390672932401,"compile_kind":0}"#;
+
+    #[test]
+    fn a_real_serde_fingerprint_trio_is_kept_by_its_lib() {
+        assert_eq!(
+            json_deps(SERDE_LIB_JSON),
+            Some(vec![
+                8_493_279_237_032_929_303,
+                9_158_963_628_958_607_518,
+                9_510_928_690_626_660_222
+            ])
+        );
+        let d = tmp("serde");
+        let p = new_target(&d.0).join("debug");
+        let serde = p.join("build/serde");
+        let build = "build-script-build-script-build";
+        let run = format!("run-{build}");
+        let unit = |h: &str, files: [(&str, &str); 2], dirs: &[&str]| {
+            let u = serde.join(h);
+            for (n, text) in files {
+                file(&u.join("fingerprint").join(n));
+                fs::write(u.join("fingerprint").join(n), text).unwrap();
+            }
+            for dir in dirs {
+                file(&u.join(dir).join("x"));
+            }
+            old_all(&u);
+        };
+        unit(
+            "19b3303b94c0caeb",
+            [("lib-serde", SERDE_LIB), ("lib-serde.json", SERDE_LIB_JSON)],
+            &["out"],
+        );
+        unit(
+            "623dc7e233f8ee5d",
+            [(&run, SERDE_RUN), (&format!("{run}.json"), SERDE_RUN_JSON)],
+            &["out", "run"],
+        );
+        unit(
+            "d229b296255535df",
+            [
+                (build, SERDE_BUILD),
+                (&format!("{build}.json"), SERDE_BUILD_JSON),
+            ],
+            &["out"],
+        );
+        // The lib was just rebuilt: its build script's run and compile stay with it.
+        let lib = serde.join("19b3303b94c0caeb");
+        file(&lib.join("out/libserde-19b3303b94c0caeb.rmeta"));
+        assert!(stale_rel(&p).is_empty());
+        old_all(&lib);
+        assert_eq!(
+            stale_rel(&p),
+            [
+                "build/serde/19b3303b94c0caeb",
+                "build/serde/623dc7e233f8ee5d",
+                "build/serde/d229b296255535df"
+            ]
+        );
+    }
+
+    #[test]
+    fn fingerprint_twins_in_both_layouts_are_all_kept() {
+        let d = tmp("twins");
+        let p = target(&d.0).join("debug");
+        let fa = p.join(".fingerprint/a-0123456789abcdef");
+        fs::write(fa.join("lib-a"), le_hex(7)).unwrap();
+        old(&fa.join("lib-a"));
+        old(&fa);
+        new_unit(&p, "m", HA, 7, &[], true);
+        new_unit(&p, "n", HB, 7, &[], true);
+        fs::write(
+            p.join(".fingerprint/b-fedcba9876543210/lib-b.json"),
+            r#"{"deps":[[1,"a",false,7]]}"#,
+        )
+        .unwrap();
+        assert_eq!(stale_rel(&p), ["incremental/a-0abc"]);
+    }
+
+    #[test]
+    fn a_new_layout_only_profile_cleans_incremental_and_finals() {
+        let d = tmp("newfinals");
+        let main = d.0.join("main");
+        fs::create_dir_all(main.join(".git/worktrees/w")).unwrap();
+        fs::write(main.join(".git/worktrees/w/commondir"), "../..\n").unwrap();
+        let wt = d.0.join("w");
+        let t = new_target(&wt);
+        let p = t.join("debug");
+        new_unit(&p, "a", HA, 1, &[], false);
+        file(&p.join("incremental/a-0abc/s-1/x"));
+        old_all(&p.join("incremental/a-0abc"));
+        file(&p.join("app"));
+        old(&p.join("app"));
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let entries = |keep| {
+            collect(vec![(t.clone(), "r".into())], &m, CUTOFF, keep)[0]
+                .entries
+                .clone()
+        };
+        assert_eq!(entries(KEEP), [p.join("incremental/a-0abc")]);
+        let none = KeepFinal {
+            debug: false,
+            release: false,
+            others: false,
+        };
+        assert_eq!(entries(none), [p.join("app"), p.join("incremental/a-0abc")]);
+        // In a git worktree the finals go whatever `keep` says.
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/w").display()),
+        )
+        .unwrap();
+        assert_eq!(entries(KEEP), [p.join("app"), p.join("incremental/a-0abc")]);
+    }
+
+    #[test]
+    fn a_keep_all_profile_keeps_new_units_and_orphans() {
+        let d = tmp("newkeepall");
+        let t = target(&d.0);
+        let r = t.join("release");
+        file(&r.join(".cargo-lock"));
+        new_unit(&r, "a", HA, 1, &[], true);
+        file(&r.join(format!("build/c/{HC}/out/x")));
+        old_all(&r.join(format!("build/c/{HC}")));
+        let m = Matcher::new(&[], &["release".to_owned()], None).unwrap();
+        let got = collect(vec![(t.clone(), "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].skipped.is_empty(), "{:?}", got[0].skipped);
+        assert!(
+            got[0]
+                .entries
+                .contains(&t.join("debug/.fingerprint/a-0123456789abcdef"))
+        );
+        assert!(!got[0].entries.iter().any(|e| e.starts_with(&r)));
+    }
+
+    #[test]
+    fn an_exclude_on_the_package_keeps_its_units() {
+        let d = tmp("newexclude");
+        let t = new_target(&d.0);
+        let p = t.join("debug");
+        new_unit(&p, "a", HA, 1, &[], true);
+        new_unit(&p, "b", HB, 2, &[], false);
+        new_unit(&p, "c", HC, 3, &[], true);
+        let m = Matcher::new(&[], &["a".to_owned()], None).unwrap();
+        let got = collect(vec![(t, "r".into())], &m, CUTOFF, KEEP);
+        assert_eq!(got[0].entries, [p.join(format!("build/c/{HC}"))]);
+    }
+
+    #[test]
+    fn a_build_script_run_unit_is_fresh_by_its_run_dir() {
+        let d = tmp("newrun");
+        let p = new_target(&d.0).join("debug");
+        for (k, h) in [HA, HB].into_iter().enumerate() {
+            let u = p.join("build/a").join(h);
+            let f = u.join("fingerprint/run-build-script-build-script-build");
+            file(&f);
+            fs::write(&f, le_hex(k as u64 + 1)).unwrap();
+            file(&u.join("out/x"));
+            file(&u.join("run/stdout"));
+            old_all(&u);
+        }
+        // The build script of `HA` just ran again.
+        file(&p.join(format!("build/a/{HA}/run/stdout")));
+        assert_eq!(stale_rel(&p), [format!("build/a/{HB}")]);
+    }
+
+    #[test]
+    fn symlinked_package_and_hash_dirs_are_not_walked() {
+        let d = tmp("newlink");
+        let p = new_target(&d.0).join("debug");
+        let outside = d.0.join("outside");
+        new_unit(&outside, "l", HA, 1, &[], true);
+        fs::create_dir_all(p.join("build/a")).unwrap();
+        std::os::unix::fs::symlink(outside.join("build/l"), p.join("build/l")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join(format!("build/l/{HA}")),
+            p.join(format!("build/a/{HB}")),
+        )
+        .unwrap();
+        new_unit(&p, "a", HC, 3, &[], true);
+        assert_eq!(stale_rel(&p), [format!("build/a/{HC}")]);
+    }
+
+    #[test]
+    fn a_legacy_build_dir_in_a_mixed_profile_goes_with_its_fingerprint() {
+        let d = tmp("mixed");
+        let p = target(&d.0).join("debug");
+        new_unit(&p, "n", HA, 1, &[], false);
+        let got = stale_rel(&p);
+        assert!(got.contains(&"build/a-0123456789abcdef".to_owned()));
+        assert!(got.contains(&".fingerprint/a-0123456789abcdef".to_owned()));
+        assert!(!got.iter().any(|x| x.starts_with("build/n")), "{got:?}");
+        // Without its fingerprint dir the new pass does not take it either.
+        fs::remove_dir_all(p.join(".fingerprint/a-0123456789abcdef")).unwrap();
+        let got = stale_rel(&p);
+        assert!(!got.iter().any(|x| x.starts_with("build/")), "{got:?}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "test fixture: short path names"
+    )]
+    fn an_unknown_entry_keeps_the_unit_and_is_noted() {
+        let d = tmp("newunknown");
+        let t = new_target(&d.0);
+        let p = t.join("debug");
+        // A stale unit with an entry Cargo 1.100 does not write, and its stale dependency.
+        let u = new_unit(&p, "a", HA, 1, &[4], true);
+        file(&u.join("extra"));
+        old_all(&u);
+        new_unit(&p, "e", "4444444444444444", 4, &[], true);
+        // A stale orphan with one too.
+        let o = p.join(format!("build/c/{HC}"));
+        file(&o.join("out/x"));
+        file(&o.join("weird"));
+        old_all(&o);
+        new_unit(&p, "b", HB, 2, &[], true);
+        let (got, notes) = stale_entries_with_notes(&[(p.clone(), false)], cutoff(), KEEP).unwrap();
+        assert_eq!(rel(&got, &p), [format!("build/b/{HB}")]);
+        assert_eq!(notes, [u.clone(), o.clone()]);
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let got = collect(vec![(t, "r".into())], &m, CUTOFF, KEEP);
+        assert_eq!(got[0].unknown, [u, o]);
+    }
+
+    /// The roots `add_tagged_targets` finds from `start` (canonical) and `tags`.
+    fn tagged_roots(start: &[&Path], tags: &[PathBuf]) -> Vec<PathBuf> {
+        let mut found: Vec<(PathBuf, String)> = start
+            .iter()
+            .map(|r| (fs::canonicalize(r).unwrap(), "m".to_owned()))
+            .collect();
+        add_tagged_targets(&mut found, tags);
+        found.into_iter().map(|(p, _)| p).collect()
+    }
+
+    #[test]
+    fn deep_tagged_targets_are_found() {
+        let d = tmp("deep");
+        let t = target(&d.0);
+        let real = fs::canonicalize(&t).unwrap();
+        let deep = [
+            "x/y/z",
+            "q/a/b/c/e",
+            "r/a/b/c/e/f",
+            "x/build",
+            "x/target/dev-stand/cargo",
+        ];
+        for r in deep {
+            tag(&t.join(r));
+        }
+        let mut want: Vec<PathBuf> = std::iter::once(real.clone())
+            .chain(deep.iter().map(|r| real.join(r)))
+            .collect();
+        want.sort();
+        assert_eq!(tagged_roots(&[&t], &[]), want);
+    }
+
+    #[test]
+    fn the_deep_scan_skips_profiles_git_node_modules_and_symlinks() {
+        let d = tmp("deepskip");
+        let t = target(&d.0);
+        for r in [
+            "debug/foo/bar",
+            ".git/x",
+            "node_modules/x",
+            "w/.git/y",
+            "w/node_modules/a/b",
+        ] {
+            tag(&t.join(r));
+        }
+        let elsewhere = d.0.join("elsewhere");
+        tag(&elsewhere.join("k"));
+        std::os::unix::fs::symlink(&elsewhere, t.join("link")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("k"), t.join("klink")).unwrap();
+        assert_eq!(tagged_roots(&[&t], &[]), [fs::canonicalize(&t).unwrap()]);
+    }
+
+    #[test]
+    fn the_depth_limit_counts_from_the_nearest_found_target() {
+        let d = tmp("depth");
+        let t = target(&d.0);
+        let real = fs::canonicalize(&t).unwrap();
+        // Depth 8 is found, depth 9 with no target between is not.
+        tag(&t.join("1/2/3/4/5/6/7/8"));
+        tag(&t.join("a/2/3/4/5/6/7/8/9"));
+        // Depth 9 from `t`, 7 from the target `m/m1` between.
+        tag(&t.join("m/m1"));
+        tag(&t.join("m/m1/1/2/3/4/5/6/7"));
+        let got = tagged_roots(&[&t], &[]);
+        let mut want = vec![
+            real.clone(),
+            real.join("1/2/3/4/5/6/7/8"),
+            real.join("m/m1"),
+            real.join("m/m1/1/2/3/4/5/6/7"),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_tagged_descendant_of_a_refused_dir_is_not_a_target() {
+        let d = tmp("refused");
+        let t = target(&d.0);
+        // `x` holds a profile of `t` (like a `<triple>` dir); `x/y` is tagged below it.
+        let x = target(&d.0.join("tmp"));
+        fs::rename(&x, t.join("x")).unwrap();
+        tag(&t.join("x/y"));
+        let real = fs::canonicalize(&t).unwrap();
+        assert_eq!(tagged_roots(&[&t], &[]), std::slice::from_ref(&real));
+        // The same when the walk found both tags.
+        let tags = [t.join("x/CACHEDIR.TAG"), t.join("x/y/CACHEDIR.TAG")];
+        assert_eq!(tagged_roots(&[&t], &tags), [real]);
+    }
+
+    #[test]
+    fn a_lockless_new_layout_dir_is_not_walked() {
+        let d = tmp("lockless");
+        let t = new_target(&d.0);
+        let p = t.join("debug");
+        let u = new_unit(&p, "a", HA, 1, &[], false);
+        fs::remove_file(p.join(".cargo-lock")).unwrap();
+        tag(&p.join("incremental"));
+        tag(&u.join("out"));
+        assert_eq!(tagged_roots(&[&t], &[]), [fs::canonicalize(&t).unwrap()]);
+    }
+
+    #[test]
+    fn a_tagged_sibling_below_a_refused_ancestor_is_still_a_target() {
+        let d = tmp("sibling");
+        // A shared tagged `CARGO_TARGET_DIR` parent: it holds the profile of `shared/target`,
+        // which does not make its other tagged child part of that target.
+        let shared = d.0.join("shared");
+        let a = target(&shared);
+        tag(&shared);
+        tag(&shared.join("b"));
+        let real = fs::canonicalize(&shared).unwrap();
+        let tags = [shared.join("CACHEDIR.TAG"), shared.join("b/CACHEDIR.TAG")];
+        assert_eq!(
+            tagged_roots(&[&a], &tags),
+            [real.join("b"), real.join("target")]
+        );
+        // Inside a found target the scan passes such a dir and finds its tagged siblings.
+        let r = target(&d.0.join("r"));
+        tag(&r.join("m"));
+        let cargo = target(&r.join("m"));
+        fs::rename(&cargo, r.join("m/cargo")).unwrap();
+        tag(&r.join("m/other"));
+        let rr = fs::canonicalize(&r).unwrap();
+        assert_eq!(
+            tagged_roots(&[&r, &r.join("m/cargo")], &[]),
+            [rr.clone(), rr.join("m/cargo"), rr.join("m/other")]
+        );
+    }
+
+    #[test]
+    fn a_tagged_nested_target_with_its_own_triple_keeps_its_host_units() {
+        let d = tmp("nestedtriple");
+        let t = target(&d.0);
+        // `t/x` is tagged with a host profile and a `<triple>` profile of its own.
+        let x = t.join("x");
+        tag(&x);
+        let dep = x.join("debug/.fingerprint/dep-00000000000000aa");
+        file(&dep.join("lib-dep"));
+        fs::write(dep.join("lib-dep"), le_hex(5)).unwrap();
+        file(&x.join("debug/.cargo-lock"));
+        old_all(&dep);
+        let tri = x.join("tri/debug");
+        let user = tri.join(".fingerprint/user-00000000000000bb");
+        file(&user.join("lib-user.json"));
+        fs::write(
+            user.join("lib-user.json"),
+            r#"{"deps":[[1,"dep",false,5]]}"#,
+        )
+        .unwrap();
+        file(&tri.join(".cargo-lock"));
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let got = collect(vec![(t.clone(), "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].skipped.is_empty(), "{:?}", got[0].skipped);
+        assert!(!got[0].entries.contains(&dep), "{:?}", got[0].entries);
+        drop(got);
+        // A build in the triple profile skips the whole target.
+        let held = File::open(tri.join(".cargo-lock")).unwrap();
+        held.lock().unwrap();
+        let got = collect(vec![(t, "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].entries.is_empty() && got[0].locks.is_empty());
+        assert_eq!(got[0].skipped.len(), 1, "{:?}", got[0].skipped);
+    }
+
+    #[test]
+    fn a_lockless_new_layout_profile_skips_the_target() {
+        let d = tmp("locklessprof");
+        let t = target(&d.0);
+        new_unit(&t.join("release"), "a", HA, 1, &[], true);
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let got = collect(vec![(t.clone(), "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].entries.is_empty(), "{:?}", got[0].entries);
+        assert_eq!(
+            got[0].skipped,
+            [(t.join("release"), "no Cargo lock file".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_or_unlisted_name_is_an_unknown_unit_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        // APFS refuses such names (EILSEQ), so the check is tested on the name alone.
+        assert!(!is_unit_entry(std::ffi::OsStr::from_bytes(b"\xff")));
+        assert!(!is_unit_entry(std::ffi::OsStr::new("extra")));
+        for n in UNIT_ENTRIES {
+            assert!(is_unit_entry(std::ffi::OsStr::new(n)));
+        }
+    }
+
+    /// Gives `0` its mode back when dropped (before `Tmp` removes the tree).
+    struct Mode(PathBuf, u32);
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1)).ok();
+        }
+    }
+
+    #[test]
+    fn an_unlistable_fingerprint_dir_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("unlistable");
+        let p = new_target(&d.0).join("debug");
+        let u = new_unit(&p, "a", HA, 1, &[], false);
+        new_unit(&p, "b", HB, 2, &[], true);
+        let fp = u.join("fingerprint");
+        let _restore = Mode(fp.clone(), 0o755);
+        fs::set_permissions(&fp, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(stale_entries(&[(p, false)], cutoff(), KEEP).is_err());
+    }
+
+    #[test]
+    fn a_nested_target_with_cross_profiles_below_a_refused_dir_is_left_alone() {
+        let d = tmp("nestedcross");
+        let t = target(&d.0);
+        let x = t.join("x");
+        tag(&x);
+        file(&x.join("debug/.fingerprint/own-00000000000000cc/lib-own"));
+        file(&x.join("debug/.cargo-lock"));
+        // `x/cargo`: a nested target with a host and a cross profile of its own.
+        let cargo = x.join("cargo");
+        tag(&cargo);
+        let dep = cargo.join("debug/.fingerprint/dep-00000000000000aa");
+        file(&dep.join("lib-dep"));
+        fs::write(dep.join("lib-dep"), le_hex(5)).unwrap();
+        file(&cargo.join("debug/.cargo-lock"));
+        old_all(&dep);
+        let tri = cargo.join("tri/debug");
+        let user = tri.join(".fingerprint/user-00000000000000bb");
+        file(&user.join("lib-user.json"));
+        fs::write(
+            user.join("lib-user.json"),
+            r#"{"deps":[[1,"dep",false,5]]}"#,
+        )
+        .unwrap();
+        file(&tri.join(".cargo-lock"));
+        let m = Matcher::new(&[], &[], None).unwrap();
+        let got = collect(vec![(t, "r".into())], &m, CUTOFF, KEEP);
+        assert!(got[0].skipped.is_empty(), "{:?}", got[0].skipped);
+        assert!(
+            !got[0].entries.iter().any(|e| e.starts_with(&cargo)),
+            "{:?}",
+            got[0].entries
+        );
     }
 }
