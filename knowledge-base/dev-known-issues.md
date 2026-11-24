@@ -159,6 +159,11 @@ fallback until a decoder exists.
 Already-cloned files (equal `ATTR_CMNEXT_CLONEID`) are counted as `already_shared` and free nothing.
 **Action**: expect the space after the next snapshot expiry, or delete local snapshots by hand
 (`tmutil deletelocalsnapshots`, needs the owner). Spot-check a few deduped pairs with `cmp`.
+The same holds for `cargo-clean` and for any deletion: on 2026-11-17 a run freed 125 GiB while
+free space stayed at ~113 GiB; `tmutil thinlocalsnapshots / 600000000000 4` (owner) removed two
+local snapshots and free space rose to 614 GiB (fact, `df`). A Time Machine exclusion does not
+keep data out of local snapshots (hypothesis). First check on "space does not come back":
+`tmutil listlocalsnapshots /`; `dust` cannot see what snapshots hold.
 
 ## A large `dedup --apply` can rotate its own log away
 
