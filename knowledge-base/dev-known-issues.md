@@ -244,6 +244,20 @@ whether Cargo changed the layout again before widening the list. Lock check agai
 `cargo test --test pipeline a_running_cargo_build_holds_a_profile_lock -- --ignored` (passed
 2026-11-17, cargo 1.100.0: the target is SKIPPED with "a build holds" during the build script).
 
+## The agent stops running after a reboot: macOS blocks it in the background
+
+**Symptom**: no run at 09:00 for days; `launchctl print` does not find the agent; a manual
+`install-launchd` works and starts a run at once (`RunAtLoad`, no run yet that day).
+**Cause**: the background item is switched off in System Settings > General > Login Items &
+Extensions. It is listed as `sh`, the program the plist starts. macOS then does not load the agent
+at login, while `launchctl bootstrap` still does (fact, macOS 27.2.1, 2026-12-23: no runs from
+2026-12-20 on after the reboot of 2026-12-19; `backgroundtaskmanagementd` logs
+`disposition=[enabled, disallowed, notified]`). Who switched it off is unknown.
+**Action**: allow `sh` there. `check-launchd` reports an unloaded agent and one that last ran
+before yesterday. The block itself is visible without root through
+`SMAppService.statusForLegacyPlist(at:)` (2 = requires approval; tried from Swift); the tool does
+not call it, since that needs Objective-C FFI.
+
 ## Many targets can exhaust the open-file limit under launchd
 
 **Symptom**: `ERROR cannot open journal .../removed.tsv: Too many open files (os error 24); nothing

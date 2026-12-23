@@ -600,6 +600,33 @@ fn check_launchd_follows_the_installed_config_and_writes_nothing() {
     let (code, text) = check(&["check-launchd"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("launchd not asked"), "{text}");
+    assert!(text.contains("last run: none yet"), "{text}");
+    // An agent that ran long ago is stale from 09:00 on; before that it may be about to run.
+    let last_run = env.state().with_file_name("last-run-day");
+    fs::create_dir_all(last_run.parent().unwrap()).unwrap();
+    fs::write(&last_run, "2000-01-01\n").unwrap();
+    let hour = || {
+        let out = Command::new("/bin/date").arg("+%H").output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let before = hour();
+    let (code, text) = check(&["check-launchd"]);
+    assert!(text.contains("2000-01-01"), "{text}");
+    if before == hour() {
+        let (want, word) = if before >= 9 {
+            (1, "STALE: ")
+        } else {
+            (0, "OK: ")
+        };
+        assert!(code == Some(want) && text.starts_with(word), "{text}");
+    }
+    if code == Some(1) {
+        assert!(text.contains("Login Items") && text.contains("install-launchd --config"));
+    }
+    fs::remove_file(&last_run).unwrap();
     // A stale script: the fix keeps the installed config.
     let script = other.with_file_name("run.sh");
     let s = fs::read_to_string(&script).unwrap();

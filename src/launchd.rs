@@ -4,6 +4,7 @@
 //! was off starts once at the next login; launchd itself coalesces runs missed during sleep.
 
 use crate::shell_quote;
+use crate::state::Day;
 use crate::sys;
 use std::fs;
 use std::io;
@@ -21,6 +22,10 @@ pub(crate) const SCRIPT_NAME: &str = "run.sh";
 pub(crate) const LAST_RUN_NAME: &str = "last-run-day";
 /// Local hour of the daily run; the script starts nothing earlier in the day.
 const RUN_HOUR: u32 = 9;
+/// Why an agent installed correctly may still not start. macOS lists it by the program it
+/// starts, `/bin/sh`; loading it by hand works in spite of the block, until the next login.
+pub(crate) const ALLOW_HINT: &str = "if macOS blocks it, it stops again after the next login: \
+     allow `sh` in System Settings > General > Login Items & Extensions";
 
 /// Everything the agent and its script refer to, all absolute.
 pub(crate) struct Agent {
@@ -215,11 +220,28 @@ pub(crate) fn install(a: &Agent) -> Result<(), String> {
 /// What `check-launchd` concludes.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    UpToDate,
+    /// With the day of the last run the agent started, if any.
+    UpToDate(Option<Day>),
+    /// Installed and loaded, but its last run was before yesterday.
+    Stale(Day),
     /// Nothing is installed or loaded.
     Install(String),
     /// Something is installed but missing, stale, unloaded or points to a missing binary.
     Reinstall(String),
+}
+
+/// The local time `check` compares the last run with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock {
+    pub yesterday: Day,
+    pub hour: u32,
+}
+
+impl Clock {
+    /// Before the run hour an agent of a Mac that was off for days had no chance to run yet.
+    fn is_stale(self, last_run: Day) -> bool {
+        self.hour >= RUN_HOUR && last_run < self.yesterday
+    }
 }
 
 /// Undoes [`shell_quote`].
@@ -279,10 +301,13 @@ fn loaded_from(plist: &Path) -> bool {
 /// Read-only check of an installation. The installed script names the binary and config it
 /// runs; `agent_for` turns them into the [`Agent`] this version would install, whose script and
 /// plist must equal the installed files byte for byte. `ask_launchd` is false in tests.
+/// Whether macOS allows the agent in the background is not asked (that takes a framework this
+/// tool does not link): `clock` shows an agent that has stopped running instead.
 pub(crate) fn check(
     plist: &Path,
     script: &Path,
     ask_launchd: bool,
+    clock: Clock,
     agent_for: impl FnOnce(PathBuf, Option<PathBuf>) -> Result<Result<Agent, String>, String>,
 ) -> Result<Verdict, String> {
     let read = |p: &Path| match fs::read_to_string(p) {
@@ -335,10 +360,23 @@ pub(crate) fn check(
             a.bin.display()
         ));
     }
+    let last_run = fs::read_to_string(&a.last_run)
+        .ok()
+        .and_then(|t| Day::parse(t.trim()));
     if ask_launchd && !loaded {
-        return reinstall("the agent is not loaded in launchd".into());
+        return reinstall(format!(
+            "the agent is not loaded in launchd (last run: {}); {ALLOW_HINT}",
+            last_run_text(last_run)
+        ));
     }
-    Ok(Verdict::UpToDate)
+    Ok(match last_run {
+        Some(day) if clock.is_stale(day) => Verdict::Stale(day),
+        _ => Verdict::UpToDate(last_run),
+    })
+}
+
+pub(crate) fn last_run_text(day: Option<Day>) -> String {
+    day.map_or_else(|| "none yet".to_owned(), |d| d.to_string())
 }
 
 /// Unloads the agent and removes `plist` and `script`; anything already gone is fine.
@@ -444,8 +482,13 @@ mod tests {
     fn check_tells_install_reinstall_and_up_to_date() {
         let dir = temp_dir("check");
         let a = agent(&dir, None);
-        let check = || {
-            check(&a.plist, &a.script, false, |bin, config| {
+        let day = |s: &str| Day::parse(s).unwrap();
+        let clock = Clock {
+            yesterday: day("2026-12-31"),
+            hour: RUN_HOUR,
+        };
+        let check_at = |clock| {
+            check(&a.plist, &a.script, false, clock, |bin, config| {
                 Ok(Ok(Agent {
                     bin,
                     config,
@@ -454,10 +497,11 @@ mod tests {
             })
             .unwrap()
         };
+        let check = || check_at(clock);
         assert!(matches!(check(), Verdict::Install(_)));
         // The plist names its script; a missing config is a reason to reinstall.
         assert_eq!(plist_script(&render_plist(&a)), Some(a.script.clone()));
-        let gone = super::check(&a.plist, &a.script, false, |_, _| {
+        let gone = super::check(&a.plist, &a.script, false, clock, |_, _| {
             Ok(Err("config gone".into()))
         });
         write_file(&a.script, &render_script(&a, RUN_HOUR), 0o755).unwrap();
@@ -467,9 +511,33 @@ mod tests {
             matches!(check(), Verdict::Reinstall(w) if w.contains("is missing or not executable"))
         );
         write_file(&a.bin, "#!/bin/sh\n", 0o755).unwrap();
-        assert_eq!(check(), Verdict::UpToDate);
+        assert_eq!(check(), Verdict::UpToDate(None));
+        // The last run: today or yesterday is fine, older is stale once the run hour has come.
+        fs::create_dir_all(a.last_run.parent().unwrap()).unwrap();
+        for (last, stale) in [
+            ("2027-01-01", false),
+            ("2026-12-31", false),
+            ("2026-12-30", true),
+            // The clock was set back.
+            ("2027-01-02", false),
+        ] {
+            fs::write(&a.last_run, format!("{last}\n")).unwrap();
+            let want = if stale {
+                Verdict::Stale(day(last))
+            } else {
+                Verdict::UpToDate(Some(day(last)))
+            };
+            assert_eq!(check(), want, "{last}");
+            let early = Clock {
+                hour: RUN_HOUR - 1,
+                ..clock
+            };
+            assert_eq!(check_at(early), Verdict::UpToDate(Some(day(last))));
+        }
+        fs::write(&a.last_run, "garbage").unwrap();
+        assert_eq!(check(), Verdict::UpToDate(None));
         assert!(matches!(gone, Ok(Verdict::Install(_))));
-        let gone = super::check(&a.plist, &a.script, false, |_, _| {
+        let gone = super::check(&a.plist, &a.script, false, clock, |_, _| {
             Ok(Err("config gone".into()))
         });
         assert_eq!(gone, Ok(Verdict::Reinstall("config gone".into())));

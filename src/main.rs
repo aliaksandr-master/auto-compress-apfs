@@ -131,7 +131,8 @@ at login and daily at 09:00; run.sh runs `run --apply` once a day from 09:00 on 
 run starts once later) and only logs to launchd.log when the binary is gone.
 uninstall-launchd: unloads the agent and removes it and run.sh.
 check-launchd: read-only; prints OK (exit 0) when the agent is installed, loaded and written by
-this version, else INSTALL or REINSTALL with the reason and the command to run (exit 1);
+this version, STALE (exit 1) when it last ran before yesterday (macOS may block it in the
+background), else INSTALL or REINSTALL with the reason and the command to run (exit 1);
 exit 2 when the check itself failed.";
 
 /// Options of `compress` (also the default command).
@@ -641,11 +642,27 @@ fn cmd_launchd(config: Option<PathBuf>, cmd: LaunchdCmd, home: &Path) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
+/// The local time for `check-launchd` at `now` (Unix seconds).
+fn launchd_clock(now: i64) -> Result<launchd::Clock, String> {
+    let clock = || {
+        let t = sys::local_time(now)?;
+        // Noon of the day before, give or take an hour of a clock change.
+        let noon_before = now - i64::from(t.hour) * 3600 - 12 * 3600;
+        let y = sys::local_time(noon_before)?;
+        Some(launchd::Clock {
+            yesterday: Day::new(y.year, y.month, y.day)?,
+            hour: t.hour,
+        })
+    };
+    clock().ok_or_else(|| "cannot determine the local date".to_owned())
+}
+
 /// `check-launchd`: read-only. The script checked is the one the installed plist starts
 /// (else the one next to the config). Compares the installed run.sh and plist with what this
 /// version would write for the binary and config run.sh names, and asks launchd whether the
 /// agent is loaded. Exit 0: nothing to do; 1: run `install-launchd` (the printed command keeps
-/// the installed config); 2: the check itself failed (unreadable file, invalid config).
+/// the installed config), or the agent has not run since before yesterday; 2: the check itself
+/// failed (unreadable file, invalid config).
 fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path) -> ExitCode {
     let script = fs::read_to_string(plist)
         .ok()
@@ -676,7 +693,12 @@ fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path
         }))
     };
     let ask_launchd = !launchd::skip_launchctl();
-    let verdict = match launchd::check(plist, script, ask_launchd, agent_for) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs().cast_signed());
+    let checked = launchd_clock(now)
+        .and_then(|clock| launchd::check(plist, script, ask_launchd, clock, agent_for));
+    let verdict = match checked {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{NAME}: check-launchd failed: {e}");
@@ -696,17 +718,25 @@ fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path
         None => format!("{NAME} install-launchd"),
     };
     match verdict {
-        launchd::Verdict::UpToDate => {
+        launchd::Verdict::UpToDate(last_run) => {
             let loaded = if ask_launchd {
                 "loaded"
             } else {
                 "launchd not asked"
             };
             println!(
-                "OK: the launchd agent is installed ({loaded}) and up to date ({})",
+                "OK: the launchd agent is installed ({loaded}) and up to date, last run: {} ({})",
+                launchd::last_run_text(last_run),
                 plist.display()
             );
             ExitCode::SUCCESS
+        }
+        launchd::Verdict::Stale(day) => {
+            println!(
+                "STALE: the agent is installed but last ran on {day}; {}; then run: {fix}",
+                launchd::ALLOW_HINT
+            );
+            ExitCode::FAILURE
         }
         launchd::Verdict::Install(why) => {
             println!("INSTALL: {why}; run: {fix}");
@@ -2832,6 +2862,26 @@ fn acquire_lock(state_dir: &Path) -> Result<Option<File>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launchd_clock_names_the_day_before() {
+        // Every hour of 2026, clock changes of the local zone included.
+        let mut days: Vec<Day> = Vec::new();
+        for hour in 0..365 * 24 {
+            let now = 1_767_225_600 + hour * 3600;
+            let clock = launchd_clock(now).unwrap();
+            let t = sys::local_time(now).unwrap();
+            assert_eq!(clock.hour, t.hour);
+            let today = Day::new(t.year, t.month, t.day).unwrap();
+            if days.last() != Some(&today) {
+                days.push(today);
+            }
+            if let [.., before, _] = days[..] {
+                assert_eq!(clock.yesterday, before, "{today}");
+            }
+        }
+        assert!(days.len() >= 365 && days.is_sorted());
+    }
 
     #[test]
     fn painted_lines() {

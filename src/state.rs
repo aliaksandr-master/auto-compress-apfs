@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const STATE_NAME: &str = "state.tsv";
 pub(crate) const DEDUP_STATE_NAME: &str = "dedup.tsv";
 
-/// A local calendar day, stored as `yyyymmdd`; only compared for equality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A local calendar day, stored as `yyyymmdd`, so days order as numbers do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Day(u32);
 
 impl Day {

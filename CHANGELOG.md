@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `check-launchd` prints `STALE` (exit 1) when the agent has not run since before yesterday, names
+  the day of the last run, and for an agent that is not loaded or stale tells where to allow it
+  when macOS blocks it in the background.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
