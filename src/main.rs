@@ -24,6 +24,7 @@ mod stat;
 mod state;
 mod sys;
 mod tm_exclude;
+mod tmachine;
 mod walk;
 
 use classify::{Class, Rules};
@@ -66,6 +67,7 @@ Usage:
   auto-compress-apfs quarantine list [--config PATH]
   auto-compress-apfs quarantine clear <PATH>|--all [--config PATH]
   auto-compress-apfs clean [--apply] [--config PATH]
+  auto-compress-apfs tmachine-clean [--apply]
   auto-compress-apfs install-launchd [--config PATH]
   auto-compress-apfs uninstall-launchd [--config PATH]
   auto-compress-apfs check-launchd [--config PATH]
@@ -118,6 +120,9 @@ from Time Machine (the sticky attribute `tmutil addexclusion` sets; tmutil is no
 existing exclusion is never removed or changed.
 dedup: identical files below the [dedup] patterns are listed by group; with --apply each
 duplicate whose metadata equals the kept file's is replaced by an APFS clone of it.
+tmachine-clean: the local Time Machine snapshots of the internal data volume are listed; with
+--apply all of them are deleted for good through /usr/bin/tmutil. Needs no config and is never
+part of run; when rights are missing, the sudo command to run is printed.
 run: trash, purge, cargo-clean, compress, dedup, tm-exclude, each as its section's `run` says (true, false
 or dry-run-only; compress is on by default, the others off); what launchd runs.
 
@@ -194,6 +199,10 @@ enum Cli {
     /// `tm-exclude` (same options as `clean`).
     TmExclude(CleanArgs),
     Dedup(DedupArgs),
+    /// `tmachine-clean`.
+    TmachineClean {
+        apply: bool,
+    },
     /// `run`: the configured steps in order, as the launchd agent starts them.
     Run(CleanArgs),
     Quarantine {
@@ -443,6 +452,20 @@ fn parse_launchd(mut it: impl Iterator<Item = String>, cmd: LaunchdCmd) -> Resul
     Ok(Cli::Launchd { config, cmd })
 }
 
+fn parse_tmachine(it: impl Iterator<Item = String>) -> Result<Cli, String> {
+    let mut apply = false;
+    for arg in it {
+        if let Some(exit) = help_or_version(&arg) {
+            return Ok(exit);
+        }
+        if arg != "--apply" {
+            return Err(format!("unknown argument `{arg}`"));
+        }
+        apply = true;
+    }
+    Ok(Cli::TmachineClean { apply })
+}
+
 fn parse_args(it: impl Iterator<Item = String>) -> Result<Cli, String> {
     let mut it = it.peekable();
     match it.peek().map(String::as_str) {
@@ -467,6 +490,7 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Cli, String> {
         Some("stat") => parse_stat(it.skip(1)),
         Some("dedup") => parse_dedup(it.skip(1)),
         Some("clean") => parse_clean(it.skip(1)),
+        Some("tmachine-clean") => parse_tmachine(it.skip(1)),
         Some("quarantine") => parse_quarantine(it.skip(1)),
         Some("install-launchd") => parse_launchd(it.skip(1), LaunchdCmd::Install),
         Some("uninstall-launchd") => parse_launchd(it.skip(1), LaunchdCmd::Uninstall),
@@ -497,6 +521,7 @@ fn main() -> ExitCode {
         Cli::TmExclude(args) => return cmd_tm_exclude(&args, &home),
         Cli::Dedup(args) => return cmd_dedup(&args, &home),
         Cli::Run(args) => return cmd_run(&args, &home),
+        Cli::TmachineClean { apply } => tmachine::clean(apply),
         Cli::Quarantine { config, cmd } => cmd_quarantine(config.as_ref(), &cmd, &home),
         Cli::Launchd { config, cmd } => cmd_launchd(config, cmd, &home),
         Cli::Exit(code) => return code,
@@ -2949,6 +2974,16 @@ mod tests {
             Ok(Cli::Dedup(a)) if a.clean.apply && a.verbose && a.clean.config.is_some()
         ));
         assert!(matches!(parse(&["dedup"]), Ok(Cli::Dedup(a)) if !a.clean.apply && !a.verbose));
+        assert!(matches!(
+            parse(&["tmachine-clean"]),
+            Ok(Cli::TmachineClean { apply: false })
+        ));
+        assert!(matches!(
+            parse(&["tmachine-clean", "--apply"]),
+            Ok(Cli::TmachineClean { apply: true })
+        ));
+        assert!(parse(&["tmachine-clean", "--apply", "/"]).is_err());
+        assert!(parse(&["tmachine-clean", "--config", "/c"]).is_err());
         assert!(parse(&["dedup", "--dir", "/x"]).is_err());
         assert!(parse(&["tm-exclude", "x"]).is_err());
         assert!(parse(&["trash", "x"]).is_err());

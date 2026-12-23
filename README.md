@@ -211,7 +211,8 @@ holds the lock exits 0 at once.
    staging dir.
 
 The original stays the source of truth until the verified atomic swap; every failure leaves it
-untouched. Only `/usr/bin/ditto` is executed, by absolute path.
+untouched. Only `/usr/bin/ditto` is executed, by absolute path (`tmachine-clean` runs
+`/usr/bin/tmutil`, the launchd commands `/bin/launchctl`).
 
 ## Usage
 
@@ -228,6 +229,7 @@ auto-compress-apfs stat [--top N] [--all] [--config PATH]
 auto-compress-apfs quarantine list [--config PATH]
 auto-compress-apfs quarantine clear <PATH>|--all [--config PATH]
 auto-compress-apfs clean [--apply] [--config PATH]
+auto-compress-apfs tmachine-clean [--apply]
 auto-compress-apfs install-launchd [--config PATH]
 auto-compress-apfs uninstall-launchd [--config PATH]
 auto-compress-apfs check-launchd [--config PATH]
@@ -394,7 +396,7 @@ auto-compress-apfs -h|--help | -V|--version
 - `tm-exclude` excludes the directories matched by the `[tm_exclude]` patterns of the config
   from Time Machine backups: it creates the sticky exclusion attribute
   `com.apple.metadata:com_apple_backup_excludeItem` with the value `tmutil addexclusion` writes
-  (`tmutil` itself is never executed). Matched files are ignored; a directory matched inside
+  (`tmutil` itself is not executed for it). Matched files are ignored; a directory matched inside
   another matched one is covered by it. An existing exclusion (any value) is never removed or
   changed and counts as already excluded. Without `--apply` it lists each directory that would
   be excluded and the refused ones with the reason, and changes nothing. With `--apply`, under
@@ -409,6 +411,16 @@ auto-compress-apfs -h|--help | -V|--version
   `tmutil removeexclusion <path>` or
   `xattr -d com.apple.metadata:com_apple_backup_excludeItem <path>` (the excluded paths are the
   INFO lines above in the log).
+- `tmachine-clean` lists the local Time Machine snapshots of the internal data volume
+  (`/System/Volumes/Data`) with the time each was taken, and the free space when there are any; they hold the blocks
+  of files deleted or replaced since. With `--apply` it deletes all of them for good with
+  `/usr/bin/tmutil deletelocalsnapshots /System/Volumes/Data`, lists again and reports how many
+  are really gone: exit 1 when one is still there (in use by a running backup, or missing
+  rights) or when `tmutil` could not list them. It never elevates itself; without root it then prints the `sudo` command to run. Files
+  that exist only in a local snapshot can no longer be restored afterwards; backups on a Time
+  Machine disk, snapshots of other volumes and an OS update's snapshots are not touched. Free
+  space may keep growing after the command ends. It reads no config, takes no lock, writes no log
+  and is never part of `run`.
 - `dedup` replaces identical regular files below the `[dedup]` patterns by APFS clones of one
   of them: the files stay separate (a later write to one does not change the other), their data
   is stored once. The walk, its hard protections and excludes are those of `compress`. Files
@@ -434,7 +446,8 @@ auto-compress-apfs -h|--help | -V|--version
   back fails it is moved to `.acz-rescue-*` with the original inside. Each replacement is an INFO line `deduped <path> clone_of=<ref>
   bytes=<size>`; the run ends with `dedup: deduped= freed≈ skipped= failed= quarantined=
   requarantined_new=` and the log line `dedup_summary ... failed= quarantined= requarantined_new=
-  dry_run=`. Time Machine local snapshots may keep the freed blocks until they expire. Exit 1
+  dry_run=`. Time Machine local snapshots may keep the freed blocks until they expire
+  (`tmachine-clean` deletes them). Exit 1
   when a replacement failed, or when `quarantine.txt` cannot be read (preview too).
   `verify` applies to dedup too: `false` and `true` compare the clone's bytes through the
   kernel; with `"extended"` a compressed clone's decmpfs data is also decoded in-process in the

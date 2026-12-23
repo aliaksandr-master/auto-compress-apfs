@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `tmachine-clean`: lists the local Time Machine snapshots of the internal data volume; with
+  `--apply` deletes all of them through `/usr/bin/tmutil` and reports what is really gone. When
+  rights are missing it prints the `sudo` command to run.
+
 ### Fixed
 
 - `cargo-clean` handles the build-dir layout of Cargo 1.100: a `build/<pkg>/<hash>` unit ages

@@ -15,6 +15,7 @@ config that reproduce it.
   network or cloud storage, `/Volumes`, system paths, privacy-protected folders without an
   explicit root, flagged or dataless items).
 - Executing anything other than `/usr/bin/ditto` (and `/bin/launchctl`, only from
-  `install-launchd` / `uninstall-launchd`).
+  `install-launchd` / `uninstall-launchd` / `check-launchd`, and `/usr/bin/tmutil`, only from
+  `tmachine-clean`).
 
 Only the latest released version is supported.

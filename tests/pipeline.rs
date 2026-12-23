@@ -2654,3 +2654,43 @@ fn cargo_clean_leaves_an_excluded_target_out_of_time_machine() {
     assert!(!x.status.success());
     force_remove(&env.base);
 }
+
+/// Preview only: `--apply` would delete the snapshots of the machine running the tests.
+#[test]
+fn tmachine_clean_preview_lists_what_tmutil_lists_and_writes_nothing() {
+    let list = || {
+        let out = Command::new("/usr/bin/tmutil")
+            .args(["listlocalsnapshots", "/System/Volumes/Data"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let Some(before) = list() else {
+        eprintln!("skipped: tmutil cannot list snapshots here");
+        return;
+    };
+    let env = Env::new("tmachine", "");
+    let fresh = env.base.join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_auto-compress-apfs"))
+        .arg("tmachine-clean")
+        .env("HOME", &fresh)
+        .output()
+        .unwrap();
+    // Time Machine makes and thins snapshots on its own: compare only when nothing moved.
+    if list().as_deref() != Some(before.as_str()) {
+        return;
+    }
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    for name in before
+        .lines()
+        .filter(|l| l.starts_with("com.apple.TimeMachine.") && l.ends_with(".local"))
+    {
+        assert!(text.contains(name), "{name} missing in {text}");
+    }
+    assert!(!text.contains("deleted"), "{text}");
+    assert_eq!(fs::read_dir(&fresh).unwrap().count(), 0, "wrote into HOME");
+}

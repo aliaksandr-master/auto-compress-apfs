@@ -157,8 +157,8 @@ fallback until a decoder exists.
 **Cause**: the replaced files' old blocks are still referenced by Time Machine local snapshots
 (fact, checked 2026-11-02: after the snapshots were deleted, used space dropped from 847G to 812G).
 Already-cloned files (equal `ATTR_CMNEXT_CLONEID`) are counted as `already_shared` and free nothing.
-**Action**: expect the space after the next snapshot expiry, or delete local snapshots by hand
-(`tmutil deletelocalsnapshots`, needs the owner). Spot-check a few deduped pairs with `cmp`.
+**Action**: expect the space after the next snapshot expiry, or delete local snapshots with
+`auto-compress-apfs tmachine-clean --apply` (run by the owner only, never during development). Spot-check a few deduped pairs with `cmp`.
 The same holds for `cargo-clean` and for any deletion: on 2026-11-17 a run freed 125 GiB while
 free space stayed at ~113 GiB; `tmutil thinlocalsnapshots / 600000000000 4` (owner) removed two
 local snapshots and free space rose to 614 GiB (fact, `df`). A Time Machine exclusion does not

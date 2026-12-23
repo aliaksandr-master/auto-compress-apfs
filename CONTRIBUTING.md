@@ -25,7 +25,8 @@ make lint test        # cargo fmt --check, cargo clippy -D warnings, cargo doc -
 - `unsafe` only for libSystem calls std lacks, each wrapper in `src/sys.rs` with a `SAFETY`
   comment (declarations from `libc`).
 - The original file may only be replaced by the verified `RENAME_SWAP` of a compressed copy, and
-  only `/usr/bin/ditto` is executed, by absolute path.
+  only `/usr/bin/ditto` is executed, by absolute path (plus `/bin/launchctl` from the launchd
+  commands and `/usr/bin/tmutil` from `tmachine-clean`).
 - A bug fix comes with a test that fails without it; a feature comes with its tests.
 - Code, comments, docs and commit messages in English.
 
