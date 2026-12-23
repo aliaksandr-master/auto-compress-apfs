@@ -33,7 +33,7 @@ struct Deleted {
     gone: usize,
     /// Listed before and still there.
     left: Vec<String>,
-    /// What tmutil said, except its lines about deleted snapshots: why one stayed.
+    /// What tmutil said, except its lines and bare names of deleted snapshots: why one stayed.
     said: Option<String>,
 }
 
@@ -105,6 +105,8 @@ fn delete(
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with("Deleted "))
+                // On success tmutil also lists the bare names of what it deleted.
+                .filter(|l| !l.starts_with(PREFIX) || l.contains(char::is_whitespace))
                 .collect();
             (!rest.is_empty()).then(|| rest.join(" | "))
         }

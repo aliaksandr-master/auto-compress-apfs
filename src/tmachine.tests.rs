@@ -235,3 +235,19 @@ fn an_unknown_result_carries_the_retry_command_unless_root() {
         assert_eq!(e.ends_with("run: sudo x"), hinted, "{e}");
     }
 }
+
+/// macOS 27.2 prints the bare names of the deleted snapshots; they are no message.
+#[test]
+fn bare_names_of_deleted_snapshots_are_not_repeated() {
+    let calls = RefCell::new(Vec::new());
+    let (two, none) = (listing(&[A, B]), listing(&[]));
+    let said = format!("{B}\n{A}\n");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let run = scripted(&two, Ok(&said), Ok(&none), &calls);
+    assert_eq!(report(true, None, &run, &mut out, &mut err), Ok(true));
+    assert_eq!(String::from_utf8(err).unwrap(), "");
+    // A name with a reason is one.
+    let reason = format!("{B}: in use");
+    let (done, _) = delete_with(Ok(&reason), Ok(&listing(&[B])));
+    assert_eq!(done.unwrap().said, Some(reason));
+}

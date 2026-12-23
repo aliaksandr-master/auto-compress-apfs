@@ -164,6 +164,8 @@ free space stayed at ~113 GiB; `tmutil thinlocalsnapshots / 600000000000 4` (own
 local snapshots and free space rose to 614 GiB (fact, `df`). A Time Machine exclusion does not
 keep data out of local snapshots (hypothesis). First check on "space does not come back":
 `tmutil listlocalsnapshots /`; `dust` cannot see what snapshots hold.
+On macOS 27.2.1 `tmachine-clean --apply` deleted both snapshots without root, and free space went
+from 83 to 153 GiB within minutes, 0.4 GiB of it before the command ended (fact, 2026-12-23).
 
 ## A large `dedup --apply` can rotate its own log away
 
