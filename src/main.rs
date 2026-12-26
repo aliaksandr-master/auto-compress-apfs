@@ -131,8 +131,9 @@ at login and daily at 09:00; run.sh runs `run --apply` once a day from 09:00 on 
 run starts once later) and only logs to launchd.log when the binary is gone.
 uninstall-launchd: unloads the agent and removes it and run.sh.
 check-launchd: read-only; prints OK (exit 0) when the agent is installed, loaded and written by
-this version, STALE (exit 1) when it last ran before yesterday (macOS may block it in the
-background), else INSTALL or REINSTALL with the reason and the command to run (exit 1);
+this version, BLOCKED (exit 1) when macOS does not allow it in the background, STALE (exit 1)
+when it last ran before yesterday, else INSTALL or REINSTALL with the reason and the command
+to run (exit 1);
 exit 2 when the check itself failed.";
 
 /// Options of `compress` (also the default command).
@@ -660,8 +661,9 @@ fn launchd_clock(now: i64) -> Result<launchd::Clock, String> {
 /// `check-launchd`: read-only. The script checked is the one the installed plist starts
 /// (else the one next to the config). Compares the installed run.sh and plist with what this
 /// version would write for the binary and config run.sh names, and asks launchd whether the
-/// agent is loaded. Exit 0: nothing to do; 1: run `install-launchd` (the printed command keeps
-/// the installed config), or the agent has not run since before yesterday; 2: the check itself
+/// agent is loaded and `ServiceManagement` whether it is allowed in the background. Exit 0:
+/// nothing to do; 1: run `install-launchd` (the printed command keeps the installed config),
+/// macOS blocks the agent, or it has not run since before yesterday; 2: the check itself
 /// failed (unreadable file, invalid config).
 fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path) -> ExitCode {
     let script = fs::read_to_string(plist)
@@ -692,12 +694,12 @@ fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path
             last_run: state_dir(home).join(launchd::LAST_RUN_NAME),
         }))
     };
-    let ask_launchd = !launchd::skip_launchctl();
+    let system = (!launchd::skip_launchctl()).then(|| launchd::ask_system(plist));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs().cast_signed());
     let checked = launchd_clock(now)
-        .and_then(|clock| launchd::check(plist, script, ask_launchd, clock, agent_for));
+        .and_then(|clock| launchd::check(plist, script, system, clock, agent_for));
     let verdict = match checked {
         Ok(v) => v,
         Err(e) => {
@@ -719,7 +721,7 @@ fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path
     };
     match verdict {
         launchd::Verdict::UpToDate(last_run) => {
-            let loaded = if ask_launchd {
+            let loaded = if system.is_some() {
                 "loaded"
             } else {
                 "launchd not asked"
@@ -735,6 +737,15 @@ fn check_launchd(config: Option<&Path>, plist: &Path, script: &Path, home: &Path
             println!(
                 "STALE: the agent is installed but last ran on {day}; {}; then run: {fix}",
                 launchd::ALLOW_HINT
+            );
+            ExitCode::FAILURE
+        }
+        launchd::Verdict::Blocked(last_run) => {
+            println!(
+                "BLOCKED: macOS does not allow the agent in the background, so it does not \
+                 start after a login (last run: {}); allow `sh` in System Settings > General > \
+                 Login Items & Extensions; then run: {fix}",
+                launchd::last_run_text(last_run)
             );
             ExitCode::FAILURE
         }

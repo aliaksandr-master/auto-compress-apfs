@@ -253,10 +253,10 @@ Extensions. It is listed as `sh`, the program the plist starts. macOS then does 
 at login, while `launchctl bootstrap` still does (fact, macOS 27.2.1, 2026-12-23: no runs from
 2026-12-20 on after the reboot of 2026-12-19; `backgroundtaskmanagementd` logs
 `disposition=[enabled, disallowed, notified]`). Who switched it off is unknown.
-**Action**: allow `sh` there. `check-launchd` reports an unloaded agent and one that last ran
-before yesterday. The block itself is visible without root through
-`SMAppService.statusForLegacyPlist(at:)` (2 = requires approval; tried from Swift); the tool does
-not call it, since that needs Objective-C FFI.
+**Action**: allow `sh` there. `check-launchd` reports the block as `BLOCKED`: it asks
+`+[SMAppService statusForLegacyURL:]` (2 = requires approval, no root needed) through the
+Objective-C runtime (`src/sys.rs`), loading ServiceManagement with `dlopen` so that other
+commands do not pull in Foundation.
 
 ## Many targets can exhaust the open-file limit under launchd
 

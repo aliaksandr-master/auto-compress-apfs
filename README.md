@@ -502,15 +502,16 @@ auto-compress-apfs -h|--help | -V|--version
   starts (without a plist, the one next to the config), takes the binary and config named there,
   and compares `run.sh` and the plist byte for byte with what this version would write for them;
   it also checks that the binary is executable and that launchd has the agent loaded from that
-  plist. It prints one line: `OK: ...` (exit 0), or `INSTALL: ...` (nothing installed) or
+  plist. On macOS 13 and later it also asks whether the agent is allowed in the background. It
+  prints one line: `OK: ...` (exit 0), or `INSTALL: ...` (nothing installed) or
   `REINSTALL: <reason>` (a file missing or different from what `install-launchd` writes now, the
   config run.sh names gone, the binary gone, the agent not loaded), or `STALE: ...` (the agent is
-  loaded, but its last run was before yesterday; not reported before 09:00), all three exit 1 and
+  loaded, but its last run was before yesterday; not reported before 09:00), or `BLOCKED: ...`
+  (the files are right, but macOS does not allow the agent in the background), all four exit 1 and
   with the command to run, which keeps the config the installed agent uses. The `OK` line names the
-  day of the last run. When macOS blocks the agent in the background, `install-launchd` starts it
-  only until the next login: allow `sh` (the agent starts `/bin/sh`) in System Settings > General >
-  Login Items & Extensions. The block itself is not detected, so right after `install-launchd` the
-  check may still print `OK`. Exit 2 (message on stderr,
+  day of the last run. A blocked agent is started by `install-launchd` only until the next login:
+  allow `sh` (the agent starts `/bin/sh`) in System Settings > General > Login Items &
+  Extensions. Exit 2 (message on stderr,
   nothing on stdout) when the check itself fails, e.g. on an invalid config. A new binary at the
   same path needs no reinstall: `run.sh` starts whatever is there.
 

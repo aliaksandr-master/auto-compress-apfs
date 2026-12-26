@@ -22,8 +22,8 @@ make lint test        # cargo fmt --check, cargo clippy -D warnings, cargo doc -
 - Rust edition 2024, stable toolchain, macOS only.
 - Dependencies are limited to `serde`, `toml`, `globset`, `applesauce-core` and `lzfse-sys`
   (both pinned to exact versions) and `libc`. Propose anything new in an issue first.
-- `unsafe` only for libSystem calls std lacks, each wrapper in `src/sys.rs` with a `SAFETY`
-  comment (declarations from `libc`).
+- `unsafe` only for libSystem and Objective-C runtime calls std lacks, each in `src/sys.rs` with a `SAFETY`
+  comment (declarations from `libc` where it has them).
 - The original file may only be replaced by the verified `RENAME_SWAP` of a compressed copy, and
   only `/usr/bin/ditto` is executed, by absolute path (plus `/bin/launchctl` from the launchd
   commands and `/usr/bin/tmutil` from `tmachine-clean`).

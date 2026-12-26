@@ -1,11 +1,12 @@
-//! Thin FFI wrappers over libSystem and the BSD flag constants this tool relies on.
+//! Thin FFI wrappers over libSystem (and one Objective-C query) and the BSD flag constants this
+//! tool relies on.
 
 #![expect(
     unsafe_code,
-    reason = "the FFI home: every libSystem call std lacks is wrapped here, each with a SAFETY comment"
+    reason = "the FFI home: every libSystem and Objective-C runtime call std lacks is wrapped here, each with a SAFETY comment"
 )]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
@@ -296,6 +297,106 @@ pub(crate) fn disable_dataless_materialization() -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The framework of `SMAppService`, loaded on demand so that only `check-launchd` pays for it.
+const SERVICE_MANAGEMENT: &CStr =
+    c"/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement";
+/// `SMAppServiceStatusRequiresApproval`: the user has switched the item off.
+const SM_REQUIRES_APPROVAL: isize = 2;
+
+#[expect(
+    clippy::unnecessary_safety_comment,
+    reason = "the SAFETY comment documents why these declarations match the C prototypes"
+)]
+// SAFETY: each declaration matches `<objc/runtime.h>` / `<objc/message.h>`: classes, selectors,
+// methods and pools are opaque pointers. `objc_msgSend` has no C prototype of its own: it is
+// declared without one and only called after a cast to the signature of the method sent. The
+// pool functions are not in the public headers: they follow the ARC runtime ABI of Clang.
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn sel_registerName(name: *const c_char) -> *mut c_void;
+    fn class_getClassMethod(class: *mut c_void, sel: *mut c_void) -> *mut c_void;
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn objc_msgSend();
+}
+
+/// Whether macOS refuses to start the launchd agent of the legacy `plist` in the background (it
+/// is switched off under Login Items & Extensions). `None` when that cannot be told: before
+/// macOS 13, or for a path that is not absolute.
+pub(crate) fn legacy_agent_blocked(plist: &Path) -> Option<bool> {
+    legacy_agent_status(plist).map(|status| status == SM_REQUIRES_APPROVAL)
+}
+
+/// `+[SMAppService statusForLegacyURL:]` of `plist`.
+fn legacy_agent_status(plist: &Path) -> Option<isize> {
+    if !plist.is_absolute() {
+        return None;
+    }
+    let path = CString::new(plist.as_os_str().as_bytes()).ok()?;
+    // SAFETY: the path is NUL-terminated; the handle is never closed, so the classes the
+    // framework registers stay valid for the rest of the process.
+    let framework = unsafe { libc::dlopen(SERVICE_MANAGEMENT.as_ptr(), libc::RTLD_LAZY) };
+    if framework.is_null() {
+        return None;
+    }
+    // SAFETY: takes no arguments; the pool is popped below on the same thread.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let status = send_legacy_status(&path);
+    // SAFETY: `pool` comes from the push above and no autoreleased object outlives this call.
+    unsafe { objc_autoreleasePoolPop(pool) };
+    status
+}
+
+/// The two messages of [`legacy_agent_status`], sent inside its autorelease pool. `path` is
+/// absolute.
+fn send_legacy_status(path: &CStr) -> Option<isize> {
+    type UrlFromPath = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+        bool,
+        *const c_void,
+    ) -> *mut c_void;
+    type StatusForUrl = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> isize;
+    // SAFETY: the name is NUL-terminated; a missing class is returned as null.
+    let service = unsafe { objc_getClass(c"SMAppService".as_ptr()) };
+    // SAFETY: as above.
+    let url_class = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+    if service.is_null() || url_class.is_null() {
+        return None;
+    }
+    // SAFETY: the name is NUL-terminated.
+    let status_sel = unsafe { sel_registerName(c"statusForLegacyURL:".as_ptr()) };
+    // SAFETY: `service` is a class and `status_sel` a registered selector.
+    let method = unsafe { class_getClassMethod(service, status_sel) };
+    if method.is_null() {
+        return None;
+    }
+    // SAFETY: the name is NUL-terminated.
+    let url_sel = unsafe {
+        sel_registerName(c"fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:".as_ptr())
+    };
+    let msg_send: unsafe extern "C" fn() = objc_msgSend;
+    // SAFETY: the signature of `+[NSURL fileURLWithFileSystemRepresentation:isDirectory:
+    // relativeToURL:]` (macOS 10.9) after the receiver and selector: `const char *`, `BOOL`
+    // (ABI-compatible with `bool`), `NSURL *`, returning `NSURL *`.
+    let url_from_path =
+        unsafe { std::mem::transmute::<unsafe extern "C" fn(), UrlFromPath>(msg_send) };
+    // SAFETY: the signature of `+[SMAppService statusForLegacyURL:]`: `NSURL *`, returning the
+    // `NSInteger` enum `SMAppServiceStatus`.
+    let status_for_url =
+        unsafe { std::mem::transmute::<unsafe extern "C" fn(), StatusForUrl>(msg_send) };
+    // SAFETY: `url_class` responds to the selector, `path` is a NUL-terminated absolute path
+    // and a null base URL is allowed.
+    let url = unsafe { url_from_path(url_class, url_sel, path.as_ptr(), false, std::ptr::null()) };
+    if url.is_null() {
+        return None;
+    }
+    // SAFETY: `service` has the class method (checked above) and `url` is a live NSURL.
+    Some(unsafe { status_for_url(service, status_sel, url) })
 }
 
 /// Name of the resource fork xattr; a decmpfs file keeps its compressed blocks there.
@@ -797,6 +898,14 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::os::macos::fs::MetadataExt as _;
+
+    #[test]
+    fn legacy_status_is_read_without_side_effects() {
+        let plist = std::env::temp_dir().join("acz-no-such-agent.plist");
+        // An unknown agent is not "switched off"; before macOS 13 the answer is `None`.
+        assert_ne!(legacy_agent_blocked(&plist), Some(true));
+        assert_eq!(legacy_agent_blocked(Path::new("agent.plist")), None);
+    }
 
     fn u32_at(buf: &[u8], o: usize) -> u32 {
         u32::from_ne_bytes(buf[o..o + 4].try_into().unwrap())

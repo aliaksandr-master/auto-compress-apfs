@@ -224,6 +224,8 @@ pub(crate) enum Verdict {
     UpToDate(Option<Day>),
     /// Installed and loaded, but its last run was before yesterday.
     Stale(Day),
+    /// Installed, but macOS does not allow it in the background; with its last run.
+    Blocked(Option<Day>),
     /// Nothing is installed or loaded.
     Install(String),
     /// Something is installed but missing, stale, unloaded or points to a missing binary.
@@ -287,6 +289,23 @@ pub(crate) fn installed_config(script: &Path) -> Option<Option<PathBuf>> {
     installed_params(&text).map(|(_, c)| c)
 }
 
+/// What macOS says about the agent of an installed plist.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct System {
+    /// launchd has the agent loaded from that plist.
+    pub loaded: bool,
+    /// The agent is switched off in the background, so it is not loaded at the next login.
+    pub blocked: bool,
+}
+
+/// Asks launchd and `ServiceManagement` about `plist`; changes nothing.
+pub(crate) fn ask_system(plist: &Path) -> System {
+    System {
+        loaded: loaded_from(plist),
+        blocked: sys::legacy_agent_blocked(plist) == Some(true),
+    }
+}
+
 /// Whether launchd has the agent loaded from `plist`.
 fn loaded_from(plist: &Path) -> bool {
     Command::new(LAUNCHCTL)
@@ -300,13 +319,12 @@ fn loaded_from(plist: &Path) -> bool {
 
 /// Read-only check of an installation. The installed script names the binary and config it
 /// runs; `agent_for` turns them into the [`Agent`] this version would install, whose script and
-/// plist must equal the installed files byte for byte. `ask_launchd` is false in tests.
-/// Whether macOS allows the agent in the background is not asked (that takes a framework this
-/// tool does not link): `clock` shows an agent that has stopped running instead.
+/// plist must equal the installed files byte for byte. `system` is what [`ask_system`] answered,
+/// `None` in tests; `clock` shows an agent that has stopped running for any other reason.
 pub(crate) fn check(
     plist: &Path,
     script: &Path,
-    ask_launchd: bool,
+    system: Option<System>,
     clock: Clock,
     agent_for: impl FnOnce(PathBuf, Option<PathBuf>) -> Result<Result<Agent, String>, String>,
 ) -> Result<Verdict, String> {
@@ -316,7 +334,7 @@ pub(crate) fn check(
         Err(e) => Err(format!("cannot read {}: {e}", p.display())),
     };
     let (installed_script, installed_plist) = (read(script)?, read(plist)?);
-    let loaded = ask_launchd && loaded_from(plist);
+    let loaded = system.is_some_and(|s| s.loaded);
     let reinstall = |why: String| Ok(Verdict::Reinstall(why));
     let (installed_script, installed_plist) = match (installed_script, installed_plist) {
         (None, None) if !loaded => {
@@ -363,7 +381,10 @@ pub(crate) fn check(
     let last_run = fs::read_to_string(&a.last_run)
         .ok()
         .and_then(|t| Day::parse(t.trim()));
-    if ask_launchd && !loaded {
+    if system.is_some_and(|s| s.blocked) {
+        return Ok(Verdict::Blocked(last_run));
+    }
+    if system.is_some() && !loaded {
         return reinstall(format!(
             "the agent is not loaded in launchd (last run: {}); {ALLOW_HINT}",
             last_run_text(last_run)
@@ -488,7 +509,7 @@ mod tests {
             hour: RUN_HOUR,
         };
         let check_at = |clock| {
-            check(&a.plist, &a.script, false, clock, |bin, config| {
+            check(&a.plist, &a.script, None, clock, |bin, config| {
                 Ok(Ok(Agent {
                     bin,
                     config,
@@ -501,7 +522,7 @@ mod tests {
         assert!(matches!(check(), Verdict::Install(_)));
         // The plist names its script; a missing config is a reason to reinstall.
         assert_eq!(plist_script(&render_plist(&a)), Some(a.script.clone()));
-        let gone = super::check(&a.plist, &a.script, false, clock, |_, _| {
+        let gone = super::check(&a.plist, &a.script, None, clock, |_, _| {
             Ok(Err("config gone".into()))
         });
         write_file(&a.script, &render_script(&a, RUN_HOUR), 0o755).unwrap();
@@ -534,10 +555,34 @@ mod tests {
             };
             assert_eq!(check_at(early), Verdict::UpToDate(Some(day(last))));
         }
+        // What macOS says: a block counts whether or not the agent is loaded right now, and
+        // wins over a stale last run.
+        let ask = |loaded, blocked| {
+            super::check(
+                &a.plist,
+                &a.script,
+                Some(System { loaded, blocked }),
+                clock,
+                |bin, config| {
+                    Ok(Ok(Agent {
+                        bin,
+                        config,
+                        ..agent(&dir, None)
+                    }))
+                },
+            )
+            .unwrap()
+        };
+        fs::write(&a.last_run, "2026-12-01\n").unwrap();
+        let last = Some(day("2026-12-01"));
+        assert_eq!(ask(true, true), Verdict::Blocked(last));
+        assert_eq!(ask(false, true), Verdict::Blocked(last));
+        assert_eq!(ask(true, false), Verdict::Stale(day("2026-12-01")));
+        assert!(matches!(ask(false, false), Verdict::Reinstall(w) if w.contains("not loaded")));
         fs::write(&a.last_run, "garbage").unwrap();
         assert_eq!(check(), Verdict::UpToDate(None));
         assert!(matches!(gone, Ok(Verdict::Install(_))));
-        let gone = super::check(&a.plist, &a.script, false, clock, |_, _| {
+        let gone = super::check(&a.plist, &a.script, None, clock, |_, _| {
             Ok(Err("config gone".into()))
         });
         assert_eq!(gone, Ok(Verdict::Reinstall("config gone".into())));

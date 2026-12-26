@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `check-launchd` prints `BLOCKED` (exit 1) when macOS 13 or later does not allow the agent in
+  the background (switched off under Login Items & Extensions), so that it would not start after
+  the next login.
+
 ### Changed
 
 - `check-launchd` prints `STALE` (exit 1) when the agent has not run since before yesterday, names
